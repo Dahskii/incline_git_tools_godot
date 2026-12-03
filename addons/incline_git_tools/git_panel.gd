@@ -1,6 +1,8 @@
 @tool
 extends VBoxContainer
 
+#Adding a change
+
 signal files_changed
 const Git = preload("res://addons/incline_git_tools/git_runner.gd")
 const VERSION = "0.5.0"
