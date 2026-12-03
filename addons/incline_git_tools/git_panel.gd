@@ -3,7 +3,8 @@ extends VBoxContainer
 
 signal files_changed
 const Git = preload("res://addons/incline_git_tools/git_runner.gd")
-const VERSION = "0.4.0"
+const VERSION = "0.4.1"
+var addon_update_pending := false
 # Public application identifier shared with the Unity edition, not a secret.
 const GITHUB_CLIENT_ID = "Ov23liZHzKmFErLWmrm2"
 const GITHUB_DEVICE_URL = "https://github.com/login/device"
@@ -417,7 +418,7 @@ func _update_github_controls() -> void:
 	github_cancel.text = "Stop waiting (check GitHub afterward)" if github_phase == "create" else "Cancel GitHub Setup"
 
 func _begin_github() -> void:
-	if worker != null or shutting_down or filesystem_refreshing or not github_phase.is_empty():
+	if worker != null or shutting_down or filesystem_refreshing or addon_update_pending or not github_phase.is_empty():
 		return
 	if not state.get("available", false) or state.get("repo", false) or not remote.text.strip_edges().is_empty():
 		_log("Repository creation requires a fresh project with no existing local repository or remote URL.")
@@ -631,7 +632,7 @@ func _commit(push_after: bool) -> void:
 	_start("commit_push" if push_after else "commit", {"message": message.text.strip_edges(), "stage": stage_mode.selected})
 
 func _start(action: String, data: Dictionary = {}) -> void:
-	if worker != null or shutting_down or filesystem_refreshing or not github_phase.is_empty():
+	if worker != null or shutting_down or filesystem_refreshing or addon_update_pending or not github_phase.is_empty():
 		return
 	current_action = action
 	started_at = Time.get_ticks_msec()
@@ -694,6 +695,8 @@ func _process(_delta: float) -> void:
 # The editor plugin owns filesystem scanning; Git buttons remain blocked
 # until the scan finishes. This is separate from network progress.
 func set_filesystem_refreshing(value: bool) -> void:
+	if addon_update_pending:
+		return
 	if value and not github_phase.is_empty():
 		_cancel_github()
 	filesystem_refreshing = value
@@ -711,6 +714,22 @@ func set_filesystem_refreshing(value: bool) -> void:
 	else:
 		progress_box.hide()
 		_apply_state()
+
+func mark_update_pending() -> void:
+	addon_update_pending = true
+	set_filesystem_refreshing(true)
+	# Keep the existing panel intact and locked until the project reopens.
+	filesystem_refreshing = true
+	for button in controls:
+		button.disabled = true
+	for field in [remote, author, email, message]:
+		field.editable = false
+	stage_mode.disabled = true
+	status_display.disabled = true
+	progress_box.hide()
+	status_label.text = "GitTools updated. Save your work and reopen the project to activate the new version."
+	_log("Git operation finished. GitTools scripts changed on disk; automatic self-reload skipped. Reopen the project before using GitTools again.")
+	_update_github_controls()
 
 func _action_label(action: String) -> String:
 	match action:
