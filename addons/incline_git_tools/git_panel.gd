@@ -3,7 +3,7 @@ extends VBoxContainer
 
 signal files_changed
 const Git = preload("res://addons/incline_git_tools/git_runner.gd")
-const VERSION = "0.1.0"
+const VERSION = "0.2.0"
 var root: String
 var worker: Thread
 var current_action := ""
@@ -22,6 +22,8 @@ var setup_box: VBoxContainer
 var sync_box: VBoxContainer
 var confirm: ConfirmationDialog
 var pending_setup: Dictionary = {}
+var review_dialog: ConfirmationDialog
+var pending_review: Dictionary = {}
 var started_at: int
 var shutting_down := false
 
@@ -48,7 +50,7 @@ func _ready() -> void:
 	scroll.add_child(content)
 	setup_box = VBoxContainer.new()
 	content.add_child(setup_box)
-	remote = _field(setup_box, "Remote URL (empty GitHub repository)", "https://github.com/owner/project.git")
+	remote = _field(setup_box, "Remote URL", "https://github.com/owner/project.git")
 	author = _field(setup_box, "Git author name (if needed)", "")
 	email = _field(setup_box, "Git author email (if needed)", "")
 	_button(setup_box, "Connect Repository & First Push", _confirm_setup)
@@ -77,9 +79,15 @@ func _ready() -> void:
 	log_text = _text_pane(content, "Command log", 100)
 	confirm = ConfirmationDialog.new()
 	confirm.title = "Connect and upload project?"
-	confirm.dialog_text = "Commit and upload this project to the entered empty remote? Review files for secrets, licenses and unwanted assets first."
+	confirm.dialog_text = "Connect this project to the entered remote and upload local files? Existing remote history will be preserved. Review files for secrets, licenses and unwanted assets first."
 	confirm.confirmed.connect(func(): _start("setup", pending_setup))
 	add_child(confirm)
+	review_dialog = ConfirmationDialog.new()
+	review_dialog.title = "Local and Remote Files Differ"
+	review_dialog.ok_button_text = "Keep Local & Connect"
+	review_dialog.confirmed.connect(func(): _start("setup", pending_review))
+	review_dialog.canceled.connect(func(): _log("Setup cancelled before importing files or changing the index."))
+	add_child(review_dialog)
 	_apply_state()
 	_start("refresh")
 
@@ -165,6 +173,18 @@ func _process(_delta: float) -> void:
 	if int(result["code"]) == 0 and (action == "commit" or action == "commit_push"):
 		message.clear()
 	_apply_state()
+	if result.has("review"):
+		pending_review = result["review"]
+		var conflicts: Array = pending_review["conflicts"]
+		var preview := ""
+		for i in range(mini(12, conflicts.size())):
+			preview += str(conflicts[i]) + "\n"
+		if conflicts.size() > 12:
+			preview += "... and %d more\n" % (conflicts.size() - 12)
+		review_dialog.dialog_text = "%d overlapping file(s) differ:\n\n%s\nKeep local versions and import %d missing remote file(s)? Remote versions remain in Git history. Cancel leaves project files untouched." % [conflicts.size(), preview, pending_review["missing"].size()]
+		review_dialog.popup_centered(Vector2i(620, 340))
+		set_process(false)
+		return
 	if action in ["setup", "pull", "rebase"]:
 		files_changed.emit()
 	set_process(false)
