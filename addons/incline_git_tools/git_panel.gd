@@ -3,7 +3,37 @@ extends VBoxContainer
 
 signal files_changed
 const Git = preload("res://addons/incline_git_tools/git_runner.gd")
-const VERSION = "0.3.1"
+const VERSION = "0.4.0"
+# Public application identifier shared with the Unity edition, not a secret.
+const GITHUB_CLIENT_ID = "Ov23liZHzKmFErLWmrm2"
+const GITHUB_DEVICE_URL = "https://github.com/login/device"
+const GITHUB_API_VERSION = "2026-03-10"
+var github_box: VBoxContainer
+var github_name: LineEdit
+var github_description: LineEdit
+var github_private: CheckButton
+var github_begin: Button
+var github_form: VBoxContainer
+var github_auth_box: VBoxContainer
+var github_status: Label
+var github_code: LineEdit
+var github_expiry: Label
+var github_open: Button
+var github_copy: Button
+var github_cancel: Button
+var github_confirm: ConfirmationDialog
+var github_timer: Timer
+var github_http: HTTPRequest
+var github_phase := ""
+var github_device_code := ""
+var github_user_code := ""
+var github_token := ""
+var github_account := ""
+var github_requested: Dictionary = {}
+var github_expires_at := 0
+var github_next_poll := 0
+var github_interval := 5
+var github_opened := false
 var filesystem_refreshing := false
 const PREFS_PATH = "user://incline_git_tools_ui.cfg"
 const ACCENT = Color("#355c76")
@@ -84,6 +114,11 @@ func _ready() -> void:
 	author = _field(setup_box, "Git author name", "If needed")
 	email = _field(setup_box, "Git author email", "If needed")
 	_button(setup_box, "Connect Repository & First Push", _confirm_setup, "accent", 32)
+	_build_github_section(setup_box)
+	remote.text_changed.connect(_github_remote_changed)
+	var saved_url: String = str(prefs.get_value("setup", "created_url", ""))
+	if Git.valid_remote(saved_url):
+		remote.text = saved_url
 	sync_box = VBoxContainer.new()
 	sync_box.add_theme_constant_override("separation", 4)
 	content.add_child(sync_box)
@@ -292,6 +327,296 @@ func _text_pane(parent: Container, title: String, height: float) -> TextEdit:
 	column.add_child(edit)
 	return edit
 
+# ---------- GitHub device authorization ----------
+# HTTP requests use the editor's normal asynchronous HTTPRequest node.
+# No token is persisted, passed to Git, printed, or put in a URL.
+func _build_github_section(parent: Container) -> void:
+	github_box = VBoxContainer.new()
+	parent.add_child(github_box)
+	var section := _section(github_box, "github_create", "Create New GitHub Repository", false)
+	github_form = VBoxContainer.new()
+	section.add_child(github_form)
+	github_name = _field(github_form, "Repository name", "MyGodotProject")
+	github_name.text = root.trim_suffix("/").get_file().replace(" ", "-")
+	github_description = _field(github_form, "Description", "Optional")
+	github_description.max_length = 350
+	github_private = CheckButton.new()
+	github_private.text = "Private repository"
+	github_private.button_pressed = true
+	github_form.add_child(github_private)
+	_note(github_form, "Creates an empty repository in your authorized personal GitHub account. Review the project before uploading.")
+	github_begin = _button(github_form, "Create Repository & Push", _begin_github, "accent", 32)
+	github_auth_box = VBoxContainer.new()
+	# Keep the active authorization visible even if its settings foldout closes.
+	github_box.add_child(github_auth_box)
+	github_status = Label.new()
+	github_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	github_auth_box.add_child(github_status)
+	_note(github_auth_box, "1. Copy your one-time code and open GitHub.\n2. Sign in if prompted, paste the code and review permissions.\n3. Authorize Incline GitTools and return to Godot.")
+	github_code = LineEdit.new()
+	github_code.editable = false
+	github_code.alignment = HORIZONTAL_ALIGNMENT_CENTER
+	github_code.add_theme_font_size_override("font_size", 24)
+	github_code.custom_minimum_size.y = 38
+	github_auth_box.add_child(github_code)
+	github_expiry = Label.new()
+	github_expiry.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	github_auth_box.add_child(github_expiry)
+	github_open = Button.new()
+	github_open.text = "Copy Code & Open GitHub"
+	github_open.custom_minimum_size.y = 34
+	_style_button(github_open, "accent")
+	github_open.pressed.connect(_github_open_browser)
+	github_auth_box.add_child(github_open)
+	github_copy = Button.new()
+	github_copy.text = "Copy Code Only"
+	github_copy.pressed.connect(func(): DisplayServer.clipboard_set(github_user_code))
+	github_auth_box.add_child(github_copy)
+	_note(github_auth_box, "The code appears here, not in email. Only enter a code from your own editor session at github.com/login/device.")
+	github_cancel = Button.new()
+	github_cancel.text = "Cancel GitHub Setup"
+	github_cancel.pressed.connect(_cancel_github)
+	github_auth_box.add_child(github_cancel)
+	github_auth_box.hide()
+	github_timer = Timer.new()
+	github_timer.wait_time = 0.25
+	github_timer.timeout.connect(_github_tick)
+	add_child(github_timer)
+	github_confirm = ConfirmationDialog.new()
+	github_confirm.title = "Create GitHub repository?"
+	github_confirm.ok_button_text = "Create & Push"
+	github_confirm.confirmed.connect(_create_github_repository)
+	github_confirm.canceled.connect(_cancel_github)
+	add_child(github_confirm)
+
+func _github_remote_changed(_value: String) -> void:
+	if github_phase.is_empty():
+		# Do not restore an old saved destination after the user edits it.
+		prefs.erase_section_key("setup", "created_url")
+		prefs.save(PREFS_PATH)
+		_update_github_controls()
+
+func _update_github_controls() -> void:
+	if not is_instance_valid(github_box):
+		return
+	var busy := not github_phase.is_empty()
+	var eligible: bool = state.get("available", false) and not state.get("repo", false) and remote.text.strip_edges().is_empty()
+	github_box.visible = busy or eligible
+	github_begin.disabled = not eligible or busy or worker != null or filesystem_refreshing
+	github_name.editable = not busy and worker == null and not filesystem_refreshing
+	github_description.editable = github_name.editable
+	github_private.disabled = not github_name.editable
+	github_auth_box.visible = busy
+	var code_ready := github_phase == "poll" and not github_user_code.is_empty()
+	github_code.visible = code_ready
+	github_expiry.visible = code_ready
+	github_open.visible = code_ready
+	github_copy.visible = code_ready
+	github_open.disabled = not code_ready
+	github_copy.disabled = not code_ready
+	github_cancel.text = "Stop waiting (check GitHub afterward)" if github_phase == "create" else "Cancel GitHub Setup"
+
+func _begin_github() -> void:
+	if worker != null or shutting_down or filesystem_refreshing or not github_phase.is_empty():
+		return
+	if not state.get("available", false) or state.get("repo", false) or not remote.text.strip_edges().is_empty():
+		_log("Repository creation requires a fresh project with no existing local repository or remote URL.")
+		return
+	var repo_name := github_name.text.strip_edges()
+	var pattern := RegEx.new()
+	pattern.compile("^[A-Za-z0-9_.-]{1,100}$")
+	if pattern.search(repo_name) == null or repo_name in [".", ".."]:
+		_log("Use 1–100 letters, numbers, periods, hyphens or underscores for the repository name.")
+		return
+	github_requested = {"name": repo_name, "description": github_description.text.strip_edges(), "private": github_private.button_pressed,
+		"author": author.text.strip_edges(), "email": email.text.strip_edges()}
+	github_phase = "device"
+	github_opened = false
+	github_open.text = "Copy Code & Open GitHub"
+	github_status.text = "Requesting a GitHub device authorization code…"
+	for button in controls:
+		button.disabled = true
+	for field in [remote, author, email, message]:
+		field.editable = false
+	stage_mode.disabled = true
+	status_display.disabled = true
+	_update_github_controls()
+	github_timer.start()
+	var scope := "repo" if github_requested["private"] else "public_repo"
+	_github_request("https://github.com/login/device/code", HTTPClient.METHOD_POST,
+		"client_id=" + GITHUB_CLIENT_ID.uri_encode() + "&scope=" + scope.uri_encode(), false)
+
+func _github_request(url: String, method: HTTPClient.Method, body: String, api: bool) -> void:
+	if github_http != null:
+		_fail_github("A GitHub request is already active.")
+		return
+	var request := HTTPRequest.new()
+	github_http = request
+	request.timeout = 30.0
+	request.max_redirects = 0
+	request.body_size_limit = 1024 * 1024
+	add_child(request)
+	request.request_completed.connect(_github_response)
+	var headers := PackedStringArray(["Accept: application/json", "User-Agent: Incline-GitTools-Godot"])
+	if api:
+		headers = PackedStringArray(["Accept: application/vnd.github+json", "User-Agent: Incline-GitTools-Godot",
+			"Authorization: Bearer " + github_token, "X-GitHub-Api-Version: " + GITHUB_API_VERSION])
+	if method == HTTPClient.METHOD_POST:
+		headers.append("Content-Type: application/json" if api else "Content-Type: application/x-www-form-urlencoded")
+	if request.request(url, headers, method, body) != OK:
+		_fail_github("Could not start the GitHub request.")
+
+func _github_response(result: int, status: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
+	var request := github_http
+	github_http = null
+	if is_instance_valid(request):
+		request.queue_free()
+	if shutting_down or github_phase.is_empty():
+		return
+	if result != HTTPRequest.RESULT_SUCCESS:
+		_fail_github("GitHub network request failed (result %d)." % result)
+		return
+	var parsed: Variant = JSON.parse_string(body.get_string_from_utf8())
+	if not parsed is Dictionary:
+		_fail_github("GitHub returned an unexpected response (HTTP %d)." % status)
+		return
+	var payload: Dictionary = parsed
+	match github_phase:
+		"device":
+			var expires := int(payload.get("expires_in", 0))
+			github_device_code = str(payload.get("device_code", ""))
+			github_user_code = str(payload.get("user_code", ""))
+			if status != 200 or github_device_code.is_empty() or github_user_code.is_empty() or expires <= 0 or str(payload.get("verification_uri", "")) != GITHUB_DEVICE_URL:
+				_fail_github("Could not start device authorization. Check GitHub application configuration.")
+				return
+			github_interval = maxi(5, int(payload.get("interval", 5)))
+			github_expires_at = Time.get_ticks_msec() + expires * 1000
+			github_next_poll = Time.get_ticks_msec() + github_interval * 1000
+			github_phase = "poll"
+			github_code.text = github_user_code
+			github_status.text = "Your authorization code is ready. Follow the instructions below."
+			_update_github_controls()
+			_github_tick()
+		"poll":
+			var token: String = str(payload.get("access_token", ""))
+			var error_code: String = str(payload.get("error", ""))
+			if status == 200 and not token.is_empty():
+				github_token = token
+				github_device_code = ""
+				github_user_code = ""
+				github_code.clear()
+				github_phase = "account"
+				github_status.text = "Checking the authorized GitHub account…"
+				_update_github_controls()
+				_github_request("https://api.github.com/user", HTTPClient.METHOD_GET, "", true)
+			elif error_code in ["authorization_pending", "slow_down"]:
+				if error_code == "slow_down":
+					github_interval += 5
+				github_next_poll = Time.get_ticks_msec() + github_interval * 1000
+			else:
+				_fail_github("GitHub authorization was declined, expired or failed. Start again.")
+		"account":
+			github_account = str(payload.get("login", ""))
+			var login_pattern := RegEx.new()
+			login_pattern.compile("^[A-Za-z0-9-]{1,100}$")
+			if status != 200 or login_pattern.search(github_account) == null:
+				_fail_github("Could not verify the authorized GitHub account.")
+				return
+			github_phase = "confirm"
+			github_status.text = "GitHub authorized. Confirm your repository and upload."
+			var visibility := "private" if github_requested["private"] else "PUBLIC"
+			github_confirm.dialog_text = "Create %s repository %s/%s and commit and upload this Godot project?\n\nReview the project for secrets, licensed content and unwanted files. Git ignore rules do not exclude every sensitive file." % [visibility, github_account, github_requested["name"]]
+			github_confirm.popup_centered(Vector2i(600, 250))
+		"create":
+			var expected := github_account + "/" + str(github_requested["name"])
+			var full_name: String = str(payload.get("full_name", ""))
+			var url: String = str(payload.get("clone_url", ""))
+			if status != 201 or full_name.to_lower() != expected.to_lower() or url.to_lower() != ("https://github.com/" + expected + ".git").to_lower() or payload.get("private", null) != github_requested["private"]:
+				_fail_github("Repository creation did not return the expected result (HTTP %d)." % status)
+				return
+			var setup_data := {"url": url, "name": github_requested["author"], "email": github_requested["email"]}
+			# Store only the non-secret destination for recovery if first push fails.
+			remote.text = url
+			prefs.set_value("setup", "created_url", url)
+			prefs.save(PREFS_PATH)
+			_clear_github()
+			_log("Created GitHub repository: " + full_name + ". Connecting with your configured Git credentials.")
+			_apply_state()
+			_start("setup", setup_data)
+
+func _github_tick() -> void:
+	if github_phase != "poll":
+		return
+	var remaining := maxi(0, int(ceil(float(github_expires_at - Time.get_ticks_msec()) / 1000.0)))
+	github_expiry.text = "Code expires in %d:%02d" % [int(float(remaining) / 60.0), remaining % 60]
+	if remaining == 0:
+		_fail_github("Authorization code expired. Start again.")
+		return
+	if github_http != null or Time.get_ticks_msec() < github_next_poll:
+		return
+	_github_request("https://github.com/login/oauth/access_token", HTTPClient.METHOD_POST,
+		"client_id=" + GITHUB_CLIENT_ID.uri_encode() + "&device_code=" + github_device_code.uri_encode() +
+		"&grant_type=" + "urn:ietf:params:oauth:grant-type:device_code".uri_encode(), false)
+
+func _github_open_browser() -> void:
+	if github_phase != "poll" or github_user_code.is_empty():
+		return
+	DisplayServer.clipboard_set(github_user_code)
+	github_opened = true
+	github_open.text = "Copy Code & Reopen GitHub"
+	github_status.text = "Waiting for authorization. Paste the copied code on GitHub, then return to Godot."
+	if OS.shell_open(GITHUB_DEVICE_URL) != OK:
+		github_status.text = "Could not open the browser. Open https://github.com/login/device manually and paste your code."
+
+func _create_github_repository() -> void:
+	if github_phase != "confirm" or github_token.is_empty():
+		return
+	if worker != null or shutting_down or filesystem_refreshing or DirAccess.dir_exists_absolute(root.path_join(".git")) or FileAccess.file_exists(root.path_join(".git")):
+		_fail_github("Local repository state changed. No remote creation request was sent.")
+		return
+	github_phase = "create"
+	github_status.text = "Creating " + github_account + "/" + str(github_requested["name"]) + "…"
+	_update_github_controls()
+	_github_request("https://api.github.com/user/repos", HTTPClient.METHOD_POST,
+		JSON.stringify({"name": github_requested["name"], "description": github_requested["description"], "private": github_requested["private"], "auto_init": false}), true)
+
+func _cancel_github() -> void:
+	if github_phase.is_empty():
+		return
+	var message_text := "GitHub setup cancelled."
+	if github_phase == "create":
+		message_text = "Creation request interrupted. Check your GitHub account before retrying; the repository may already exist."
+	_clear_github()
+	_log(message_text)
+	_apply_state()
+
+func _fail_github(reason: String) -> void:
+	if github_phase == "create":
+		reason += " Check your GitHub account before retrying; creation may already have succeeded."
+	_clear_github()
+	_log(reason)
+	_apply_state()
+
+func _clear_github() -> void:
+	github_phase = ""
+	if is_instance_valid(github_timer):
+		github_timer.stop()
+	if is_instance_valid(github_http):
+		github_http.cancel_request()
+		github_http.queue_free()
+	github_http = null
+	github_device_code = ""
+	github_user_code = ""
+	github_token = ""
+	github_account = ""
+	github_requested.clear()
+	if is_instance_valid(github_code):
+		github_code.clear()
+	if is_instance_valid(github_confirm):
+		github_confirm.hide()
+	if is_instance_valid(github_auth_box):
+		github_auth_box.hide()
+
 func _confirm_setup() -> void:
 	if not Git.valid_remote(remote.text.strip_edges()):
 		_log("Enter an HTTPS or SSH URL without embedded credentials.")
@@ -306,7 +631,7 @@ func _commit(push_after: bool) -> void:
 	_start("commit_push" if push_after else "commit", {"message": message.text.strip_edges(), "stage": stage_mode.selected})
 
 func _start(action: String, data: Dictionary = {}) -> void:
-	if worker != null or shutting_down or filesystem_refreshing:
+	if worker != null or shutting_down or filesystem_refreshing or not github_phase.is_empty():
 		return
 	current_action = action
 	started_at = Time.get_ticks_msec()
@@ -324,6 +649,7 @@ func _start(action: String, data: Dictionary = {}) -> void:
 	status_display.disabled = true
 	progress_box.show()
 	progress_label.text = _action_label(action) + "…"
+	_update_github_controls()
 	set_process(true)
 
 func _process(_delta: float) -> void:
@@ -345,6 +671,9 @@ func _process(_delta: float) -> void:
 	if int(result["code"]) == 0 and (action == "commit" or action == "commit_push"):
 		message.clear()
 	_apply_state()
+	if action == "setup" and state.get("head", false):
+		prefs.erase_section_key("setup", "created_url")
+		prefs.save(PREFS_PATH)
 	if result.has("review"):
 		pending_review = result["review"]
 		var conflicts: Array = pending_review["conflicts"]
@@ -365,6 +694,8 @@ func _process(_delta: float) -> void:
 # The editor plugin owns filesystem scanning; Git buttons remain blocked
 # until the scan finishes. This is separate from network progress.
 func set_filesystem_refreshing(value: bool) -> void:
+	if value and not github_phase.is_empty():
+		_cancel_github()
 	filesystem_refreshing = value
 	if value:
 		for button in controls:
@@ -376,6 +707,7 @@ func set_filesystem_refreshing(value: bool) -> void:
 		progress.indeterminate = true
 		progress_label.text = "Refreshing Godot project files…"
 		progress_box.show()
+		_update_github_controls()
 	else:
 		progress_box.hide()
 		_apply_state()
@@ -440,6 +772,7 @@ func _apply_state() -> void:
 		field.editable = true
 	stage_mode.disabled = false
 	status_display.disabled = false
+	_update_github_controls()
 
 func _log(value: String) -> void:
 	# Redact common URL userinfo before showing command results.
@@ -452,6 +785,7 @@ func _log(value: String) -> void:
 
 func shutdown() -> void:
 	shutting_down = true
+	_clear_github()
 	# OS.execute is blocking inside the worker, not in the editor frame.
 	# This milestone does not expose cancellation; wait before freeing its script.
 	if worker != null:

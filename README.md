@@ -1,6 +1,6 @@
 # Incline GitTools for Godot
 
-Independent MIT-licensed Godot 4 editor add-on, written in GDScript. Development milestone 0.3.1, not a release. The Unity edition is separate.
+Independent MIT-licensed Godot 4 editor add-on, written in GDScript. Development milestone 0.4.0, not a release. The Unity edition is separate.
 
 ## Test
 Open project.godot in Godot 4.4 or newer (standard or .NET editor). Install Git 2.28+ and configure Git Credential Manager or SSH. In Project > Project Settings > Plugins, enable Incline GitTools, then open the Incline GitTools bottom panel. For installation elsewhere, copy only addons/incline_git_tools.
@@ -15,3 +15,6 @@ License: MIT. See LICENSE.txt inside the addon.
 
 ### Filesystem refresh and plugin updates
 After setup/pull/rebase, GitTools queues a filesystem scan, waits for any current scan to finish, displays refresh progress and blocks Git actions until the new scan completes. If GitTools panel/backend scripts changed, it attempts to rebuild the panel after the scan and preserves its log and pending commit message. Project > Tools > Reload Incline GitTools also requests a rebuild. Changes to the entry-point plugin.gd itself require disabling/re-enabling the plugin or reloading the project; the bootstrap is intentionally kept stable. Install v0.3.1 once by re-enabling the plugin or reopening the project. The new reload path has not been runtime tested. It does not restart Godot, save scenes, or change global editor settings.
+
+### Create a new GitHub repository (0.4.0)
+In a fresh project with no local Git repository and an empty Repo URL, expand Create New GitHub Repository. Enter a name and optional description, leave Private repository enabled unless you intend public distribution, then click Create Repository & Push. Godot displays the device code and instructions first. Copy Code & Open GitHub copies the code and opens the official device page. Authorize, return to Godot and confirm the destination account, visibility and upload. The tool creates an empty personal repository and hands its URL to the existing setup workflow. Git credential helper authentication is separate; if setup stops, use the saved remote URL to resume. Device flow uses the same public app identifier as Unity, no client secret. Access tokens and device codes are not persisted or logged. Private creation requests repo scope, public creation requests public_repo (GitHub Apps use their configured permissions). Cancellation during remote creation cannot undo a server-side operation. v0.4.0 is not runtime-tested; test on a fresh disposable project. The bootstrap and Git runner are unchanged, so this update can also exercise the panel hot-reload path.
