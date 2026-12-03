@@ -5,7 +5,11 @@ extends VBoxContainer
 
 signal files_changed
 const Git = preload("res://addons/incline_git_tools/git_runner.gd")
-const VERSION = "0.5.0"
+const VERSION = "0.6.0"
+var job_runner: RefCounted
+var cancel_transfer: Button
+var live_streamed := false
+var progress_phase := ""
 const WORKTREE_ACTIONS = ["setup", "pull", "rebase", "branch_switch", "branch_create", "stash", "stash_pop", "stash_apply"]
 var branch_picker: OptionButton
 var branch_current: Label
@@ -118,6 +122,13 @@ func _ready() -> void:
 	progress.show_percentage = false
 	progress.indeterminate = true
 	progress_box.add_child(progress)
+	cancel_transfer = Button.new()
+	cancel_transfer.text = "Cancel Transfer"
+	cancel_transfer.tooltip_text = "Interrupt the active fetch or push. Remote changes may already have been accepted."
+	_style_button(cancel_transfer, "danger")
+	cancel_transfer.pressed.connect(_cancel_transfer)
+	progress_box.add_child(cancel_transfer)
+	cancel_transfer.hide()
 	progress_box.hide()
 	var scroll := ScrollContainer.new()
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
@@ -804,10 +815,17 @@ func _start(action: String, data: Dictionary = {}) -> void:
 		return
 	current_action = action
 	started_at = Time.get_ticks_msec()
+	job_runner = Git.new()
+	live_streamed = false
+	progress_phase = ""
+	progress.indeterminate = true
+	progress.show_percentage = false
+	cancel_transfer.hide()
 	worker = Thread.new()
-	var err := worker.start(Git.perform.bind(root, action, data.duplicate(true)))
+	var err := worker.start(job_runner.perform.bind(root, action, data.duplicate(true)))
 	if err != OK:
 		worker = null
+		job_runner = null
 		_log("Could not start Git worker: " + str(err))
 		return
 	for button in controls:
@@ -822,22 +840,70 @@ func _start(action: String, data: Dictionary = {}) -> void:
 	_update_github_controls()
 	set_process(true)
 
+func _cancel_transfer() -> void:
+	if worker == null or job_runner == null:
+		return
+	job_runner.request_cancel()
+	cancel_transfer.disabled = true
+
+func _render_transfer_progress() -> void:
+	if job_runner == null:
+		return
+	var live: Dictionary = job_runner.progress_snapshot()
+	var phase: String = str(live.get("phase", ""))
+	var percent: int = int(live.get("percent", -1))
+	var speed: String = str(live.get("speed", ""))
+	var elapsed := float(Time.get_ticks_msec() - started_at) / 1000.0
+	progress_phase = phase
+	progress.indeterminate = percent < 0
+	progress.show_percentage = percent >= 0
+	if percent >= 0:
+		progress.value = percent
+	var details := _action_label(current_action)
+	if not phase.is_empty():
+		details += " — " + phase
+	if not speed.is_empty():
+		details += " — " + speed
+	progress_label.text = "%s   %.1fs" % [details, elapsed]
+	var requested: bool = live.get("cancel_requested", false)
+	cancel_transfer.visible = bool(live.get("can_cancel", false)) or requested
+	cancel_transfer.disabled = requested or not bool(live.get("can_cancel", false))
+	cancel_transfer.text = "Cancellation requested…" if requested else "Cancel Transfer"
+	var lines: Array = live.get("lines", [])
+	if not lines.is_empty():
+		live_streamed = true
+		_log("\n".join(PackedStringArray(lines)))
+
+func _result_summary(value: String) -> String:
+	# Git emits hundreds of carriage-return progress updates. Keep the
+	# actual command outcome without reprinting every progress frame.
+	var regex := RegEx.new()
+	regex.compile("(?i)^(?:remote:\\s*)?[^:]+:\\s*\\d{1,3}%")
+	var kept := PackedStringArray()
+	for line in value.replace("\r", "\n").split("\n", false):
+		if regex.search(line.strip_edges()) == null:
+			kept.append(line)
+	return "\n".join(kept).right(16000)
+
 func _process(_delta: float) -> void:
 	if worker == null:
 		set_process(false)
 		return
+	_render_transfer_progress()
 	if worker.is_alive():
-		progress_label.text = "%s…  %.1fs" % [_action_label(current_action), (Time.get_ticks_msec() - started_at) / 1000.0]
 		return
 	var response: Dictionary = worker.wait_to_finish()
+	_render_transfer_progress()
 	worker = null
+	job_runner = null
+	cancel_transfer.hide()
 	progress_box.hide()
 	var action := current_action
 	current_action = ""
 	state = response["state"]
 	var result: Dictionary = response["result"]
 	if action != "refresh":
-		_log(("%s — exit %s\n%s" % [action, result["code"], result["text"]]).strip_edges())
+		_log(("%s — exit %s\n%s" % [action, result["code"], _result_summary(str(result["text"]))]).strip_edges())
 	if int(result["code"]) == 0:
 		if action in ["commit", "commit_push"]:
 			message.clear()
@@ -882,6 +948,8 @@ func set_filesystem_refreshing(value: bool) -> void:
 		stage_mode.disabled = true
 		status_display.disabled = true
 		progress.indeterminate = true
+		progress.show_percentage = false
+		cancel_transfer.hide()
 		progress_label.text = "Refreshing Godot project files…"
 		progress_box.show()
 		_update_branch_stash_controls()
@@ -990,10 +1058,13 @@ func _log(value: String) -> void:
 func shutdown() -> void:
 	shutting_down = true
 	_clear_github()
-	# OS.execute is blocking inside the worker, not in the editor frame.
-	# This milestone does not expose cancellation; wait before freeing its script.
+	# Join before freeing any script. If a cancellable transfer is active,
+	# ask the worker to interrupt its process tree first.
 	if worker != null:
+		if job_runner != null:
+			job_runner.request_cancel()
 		worker.wait_to_finish()
 		worker = null
+		job_runner = null
 		if current_action in WORKTREE_ACTIONS:
 			files_changed.emit()
