@@ -3,7 +3,23 @@ extends VBoxContainer
 
 signal files_changed
 const Git = preload("res://addons/incline_git_tools/git_runner.gd")
-const VERSION = "0.4.1"
+const VERSION = "0.5.0"
+const WORKTREE_ACTIONS = ["setup", "pull", "rebase", "branch_switch", "branch_create", "stash", "stash_pop", "stash_apply"]
+var branch_picker: OptionButton
+var branch_current: Label
+var new_branch: LineEdit
+var switch_button: Button
+var create_branch_button: Button
+var delete_branch_button: Button
+var stash_picker: OptionButton
+var stash_message: LineEdit
+var stash_untracked: CheckButton
+var stash_pop_button: Button
+var stash_apply_button: Button
+var push_tags_button: Button
+var operation_confirm: ConfirmationDialog
+var confirmed_action := ""
+var confirmed_data: Dictionary = {}
 var addon_update_pending := false
 # Public application identifier shared with the Unity edition, not a secret.
 const GITHUB_CLIENT_ID = "Ov23liZHzKmFErLWmrm2"
@@ -150,12 +166,32 @@ func _ready() -> void:
 	var secondary := _row(sync_section)
 	_button(secondary, "Pull (rebase)", func(): _start("rebase"))
 	_button(secondary, "Fetch", func(): _start("fetch"))
-	_pending_button(secondary, "Push tags")
+	push_tags_button = _button(secondary, "Push tags", _confirm_push_tags)
 	_pending_button(sync_section, "Force Push (lease)", "danger")
 	var branch_section := _section(sync_box, "branches", "Branches", false)
-	_note(branch_section, "Branch switching, creation and deletion will be added in the branch milestone.")
+	branch_current = Label.new()
+	branch_section.add_child(branch_current)
+	branch_picker = _dropdown(branch_section, "Switch to")
+	branch_picker.item_selected.connect(func(_index: int): _update_branch_stash_controls())
+	switch_button = _button(branch_section, "Switch Branch", _switch_branch)
+	new_branch = _field(branch_section, "New branch", "feature/my-feature")
+	new_branch.text_changed.connect(func(_value: String): _update_branch_stash_controls())
+	create_branch_button = _button(branch_section, "Create & Switch", _create_branch, "accent")
+	delete_branch_button = _button(branch_section, "Delete selected branch", _confirm_delete_branch, "danger")
 	var stash_section := _section(sync_box, "stash", "Stash", false)
-	_note(stash_section, "Stash controls will be added in the stash milestone.")
+	stash_message = _field(stash_section, "Stash message", "Optional")
+	stash_untracked = CheckButton.new()
+	stash_untracked.text = "Include untracked files"
+	stash_untracked.button_pressed = bool(prefs.get_value("ui", "stash_untracked", false))
+	stash_untracked.toggled.connect(func(value: bool): _save_pref("stash_untracked", value))
+	stash_section.add_child(stash_untracked)
+	_button(stash_section, "Stash", _stash_changes, "accent")
+	stash_picker = _dropdown(stash_section, "Stashes")
+	stash_picker.item_selected.connect(func(_index: int): _update_branch_stash_controls())
+	var stash_row := _row(stash_section)
+	stash_apply_button = _button(stash_row, "Stash Apply", func(): _restore_stash(false))
+	stash_pop_button = _button(stash_row, "Stash Pop", func(): _restore_stash(true), "accent")
+	_note(stash_section, "Apply keeps the stash. Pop removes it only after a successful restore.")
 	var history_section := _section(sync_box, "history", "History", true)
 	history_text = _text_pane(history_section, "", 130)
 	var danger_section := _section(sync_box, "danger", "Danger Zone", false, true)
@@ -209,6 +245,13 @@ func _ready() -> void:
 	review_dialog.confirmed.connect(func(): _start("setup", pending_review))
 	review_dialog.canceled.connect(func(): _log("Setup cancelled before importing files or changing the index."))
 	add_child(review_dialog)
+	operation_confirm = ConfirmationDialog.new()
+	operation_confirm.confirmed.connect(_run_confirmed_operation)
+	operation_confirm.canceled.connect(func():
+		confirmed_action = ""
+		confirmed_data.clear()
+	)
+	add_child(operation_confirm)
 	_apply_state()
 	_start("refresh")
 
@@ -441,6 +484,7 @@ func _begin_github() -> void:
 		field.editable = false
 	stage_mode.disabled = true
 	status_display.disabled = true
+	_update_branch_stash_controls()
 	_update_github_controls()
 	github_timer.start()
 	var scope := "repo" if github_requested["private"] else "public_repo"
@@ -618,6 +662,128 @@ func _clear_github() -> void:
 	if is_instance_valid(github_auth_box):
 		github_auth_box.hide()
 
+# ---------- Branches, stashes and tags ----------
+func _dropdown(parent: Container, title: String) -> OptionButton:
+	var row := _row(parent)
+	var label := Label.new()
+	label.text = title
+	row.add_child(label)
+	var picker := OptionButton.new()
+	picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	picker.fit_to_longest_item = false
+	row.add_child(picker)
+	return picker
+
+func _selected_branch() -> String:
+	if branch_picker.selected < 0 or branch_picker.item_count == 0:
+		return ""
+	return str(branch_picker.get_item_metadata(branch_picker.selected))
+
+func _selected_stash() -> Dictionary:
+	if stash_picker.selected < 0 or stash_picker.item_count == 0:
+		return {}
+	var value: Variant = stash_picker.get_item_metadata(stash_picker.selected)
+	return value if value is Dictionary else {}
+
+func _refresh_branch_stash_lists() -> void:
+	var previous_branch := _selected_branch()
+	var previous_stash := _selected_stash()
+	branch_picker.clear()
+	var selected_branch_index := -1
+	var current_index := -1
+	var branch: String = str(state.get("branch", ""))
+	branch_current.text = "Current: " + (branch if not branch.is_empty() else "(none)")
+	for name in state.get("branches", PackedStringArray()):
+		var index := branch_picker.item_count
+		branch_picker.add_item(str(name))
+		branch_picker.set_item_metadata(index, str(name))
+		if name == previous_branch:
+			selected_branch_index = index
+		if name == branch:
+			current_index = index
+	if branch_picker.item_count == 0:
+		branch_picker.add_item("No local branches")
+		branch_picker.set_item_metadata(0, "")
+		branch_picker.select(0)
+	else:
+		branch_picker.select(selected_branch_index if selected_branch_index >= 0 else maxi(current_index, 0))
+	stash_picker.clear()
+	var selected_stash_index := 0
+	for entry in state.get("stashes", []):
+		var index := stash_picker.item_count
+		stash_picker.add_item(str(entry["label"]))
+		stash_picker.set_item_metadata(index, entry)
+		if entry["oid"] == previous_stash.get("oid", ""):
+			selected_stash_index = index
+	if stash_picker.item_count == 0:
+		stash_picker.add_item("No stashes")
+		stash_picker.set_item_metadata(0, {})
+	stash_picker.select(selected_stash_index)
+
+func _update_branch_stash_controls() -> void:
+	if not is_instance_valid(branch_picker):
+		return
+	var ready: bool = state.get("available", false) and state.get("head", false)
+	var locked := not ready or worker != null or filesystem_refreshing or addon_update_pending or shutting_down or not github_phase.is_empty()
+	var selected := _selected_branch()
+	var different: bool = not selected.is_empty() and selected != str(state.get("branch", ""))
+	branch_picker.disabled = locked or selected.is_empty()
+	switch_button.disabled = locked or not different
+	delete_branch_button.disabled = locked or not different
+	new_branch.editable = not locked
+	create_branch_button.disabled = locked or new_branch.text.strip_edges().is_empty()
+	stash_message.editable = not locked
+	stash_untracked.disabled = locked
+	var has_stash := not _selected_stash().is_empty()
+	stash_picker.disabled = locked or not has_stash
+	stash_pop_button.disabled = locked or not has_stash
+	stash_apply_button.disabled = locked or not has_stash
+	push_tags_button.disabled = locked or str(state.get("origin", "")).is_empty()
+
+func _switch_branch() -> void:
+	var name := _selected_branch()
+	if not name.is_empty():
+		_start("branch_switch", {"branch": name})
+
+func _create_branch() -> void:
+	var name := new_branch.text.strip_edges()
+	if not name.is_empty():
+		_start("branch_create", {"branch": name})
+
+func _confirm_operation(title: String, description: String, action: String, data: Dictionary) -> void:
+	if worker != null or filesystem_refreshing or addon_update_pending or not github_phase.is_empty():
+		return
+	confirmed_action = action
+	confirmed_data = data.duplicate(true)
+	operation_confirm.title = title
+	operation_confirm.dialog_text = description
+	operation_confirm.popup_centered(Vector2i(540, 200))
+
+func _run_confirmed_operation() -> void:
+	var action := confirmed_action
+	var data := confirmed_data.duplicate(true)
+	confirmed_action = ""
+	confirmed_data.clear()
+	if not action.is_empty():
+		_start(action, data)
+
+func _confirm_delete_branch() -> void:
+	var name := _selected_branch()
+	if name.is_empty() or name == state.get("branch", ""):
+		return
+	_confirm_operation("Delete Local Branch?", "Delete local branch %s?\nGit will refuse if it is not fully merged according to its normal safe-delete rules. No remote branch will be deleted." % name, "branch_delete", {"branch": name})
+
+func _stash_changes() -> void:
+	_start("stash", {"message": stash_message.text.strip_edges(), "untracked": stash_untracked.button_pressed})
+
+func _restore_stash(pop: bool) -> void:
+	var entry := _selected_stash()
+	if not entry.is_empty():
+		_start("stash_pop" if pop else "stash_apply", {"ref": entry["ref"], "oid": entry["oid"]})
+
+func _confirm_push_tags() -> void:
+	_confirm_operation("Push Tags?", "Push all local Git tags to origin? Existing remote tags will not be force-updated.", "push_tags", {})
+
 func _confirm_setup() -> void:
 	if not Git.valid_remote(remote.text.strip_edges()):
 		_log("Enter an HTTPS or SSH URL without embedded credentials.")
@@ -650,6 +816,7 @@ func _start(action: String, data: Dictionary = {}) -> void:
 	status_display.disabled = true
 	progress_box.show()
 	progress_label.text = _action_label(action) + "…"
+	_update_branch_stash_controls()
 	_update_github_controls()
 	set_process(true)
 
@@ -669,8 +836,13 @@ func _process(_delta: float) -> void:
 	var result: Dictionary = response["result"]
 	if action != "refresh":
 		_log(("%s — exit %s\n%s" % [action, result["code"], result["text"]]).strip_edges())
-	if int(result["code"]) == 0 and (action == "commit" or action == "commit_push"):
-		message.clear()
+	if int(result["code"]) == 0:
+		if action in ["commit", "commit_push"]:
+			message.clear()
+		elif action == "branch_create":
+			new_branch.clear()
+		elif action == "stash":
+			stash_message.clear()
 	_apply_state()
 	if action == "setup" and state.get("head", false):
 		prefs.erase_section_key("setup", "created_url")
@@ -687,7 +859,7 @@ func _process(_delta: float) -> void:
 		review_dialog.popup_centered(Vector2i(620, 340))
 		set_process(false)
 		return
-	if action in ["setup", "pull", "rebase"]:
+	if action in WORKTREE_ACTIONS:
 		set_filesystem_refreshing(true)
 		files_changed.emit()
 	set_process(false)
@@ -710,6 +882,7 @@ func set_filesystem_refreshing(value: bool) -> void:
 		progress.indeterminate = true
 		progress_label.text = "Refreshing Godot project files…"
 		progress_box.show()
+		_update_branch_stash_controls()
 		_update_github_controls()
 	else:
 		progress_box.hide()
@@ -729,6 +902,7 @@ func mark_update_pending() -> void:
 	progress_box.hide()
 	status_label.text = "GitTools updated. Save your work and reopen the project to activate the new version."
 	_log("Git operation finished. GitTools scripts changed on disk; automatic self-reload skipped. Reopen the project before using GitTools again.")
+	_update_branch_stash_controls()
 	_update_github_controls()
 
 func _action_label(action: String) -> String:
@@ -741,6 +915,13 @@ func _action_label(action: String) -> String:
 		"pull": return "Pulling changes"
 		"rebase": return "Pulling with rebase"
 		"fetch": return "Fetching remote refs"
+		"branch_switch": return "Switching branch"
+		"branch_create": return "Creating and switching branch"
+		"branch_delete": return "Deleting local branch"
+		"stash": return "Stashing changes"
+		"stash_pop": return "Restoring and popping stash"
+		"stash_apply": return "Applying stash"
+		"push_tags": return "Pushing tags"
 		_: return "Running Git"
 
 func _update_summary() -> void:
@@ -791,6 +972,8 @@ func _apply_state() -> void:
 		field.editable = true
 	stage_mode.disabled = false
 	status_display.disabled = false
+	_refresh_branch_stash_lists()
+	_update_branch_stash_controls()
 	_update_github_controls()
 
 func _log(value: String) -> void:
@@ -810,5 +993,5 @@ func shutdown() -> void:
 	if worker != null:
 		worker.wait_to_finish()
 		worker = null
-		if current_action in ["setup", "pull", "rebase"]:
+		if current_action in WORKTREE_ACTIONS:
 			files_changed.emit()

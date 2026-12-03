@@ -36,12 +36,68 @@ static func snapshot(root: String) -> Dictionary:
 	var origin := run(root, ["remote", "get-url", "origin"])
 	var status := run(root, ["status", "--porcelain=v1", "-b"])
 	var history := run(root, ["log", "--oneline", "-n", "12"])
+	var branches := run(root, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"])
+	var stashes := run(root, ["stash", "list", "--format=%gd%x09%H%x09%gs"])
 	var author := run(root, ["var", "GIT_AUTHOR_IDENT"])
 	var committer := run(root, ["var", "GIT_COMMITTER_IDENT"])
 	return {"available": true, "repo": true, "head": success(head), "branch": branch["text"] if success(branch) else "HEAD",
 		"upstream": upstream["text"] if success(upstream) else "", "origin": origin["text"] if success(origin) else "",
 		"status": status["text"] if success(status) else "Status unavailable.", "history": history["text"] if success(history) else "",
+		"branches": str(branches["text"]).split("\n", false) if success(branches) else PackedStringArray(),
+		"stashes": parse_stashes(str(stashes["text"])) if success(stashes) else [],
 		"identity": success(author) and success(committer), "message": version["text"]}
+
+static func parse_stashes(output: String) -> Array:
+	var entries: Array = []
+	for line in output.split("\n", false):
+		var fields := line.split("\t", true, 2)
+		if fields.size() == 3 and fields[0].begins_with("stash@{"):
+			entries.append({"ref": fields[0], "oid": fields[1], "label": fields[0] + ": " + fields[2]})
+	return entries
+
+static func valid_branch(root: String, name: String) -> bool:
+	if name.is_empty() or name.begins_with("-") or name == "HEAD" or name.contains("\n") or name.contains("\r"):
+		return false
+	return success(run(root, ["check-ref-format", "refs/heads/" + name]))
+
+static func branch_action(root: String, action: String, data: Dictionary, state: Dictionary) -> Dictionary:
+	var name: String = str(data.get("branch", ""))
+	if not valid_branch(root, name):
+		return failure("Enter a valid local branch name.")
+	var exists: bool = name in state.get("branches", PackedStringArray())
+	if action == "branch_create":
+		if exists:
+			return failure("A local branch with that name already exists.")
+		return run(root, ["switch", "-c", name])
+	if not exists:
+		return failure("The selected local branch no longer exists. Refresh Git status.")
+	if name == state.get("branch", ""):
+		return failure("The selected branch is already checked out.")
+	if action == "branch_switch":
+		return run(root, ["switch", "--no-guess", "--", name])
+	# Git's ordinary merged-branch check is retained. Never use -D here.
+	return run(root, ["branch", "-d", "--", name])
+
+static func stash_action(root: String, action: String, data: Dictionary, state: Dictionary) -> Dictionary:
+	if action == "stash":
+		var args: Array = ["stash", "push"]
+		if bool(data.get("untracked", false)):
+			args.append("--include-untracked")
+		var message: String = str(data.get("message", "")).strip_edges()
+		if not message.is_empty():
+			args.append("-m")
+			args.append(message)
+		return run(root, args)
+	var selected: String = str(data.get("ref", ""))
+	var oid: String = str(data.get("oid", ""))
+	for entry in state.get("stashes", []):
+		if entry["ref"] == selected and entry["oid"] == oid:
+			# Resolve the selected stash again immediately before acting.
+			var actual := run(root, ["rev-parse", "--verify", selected])
+			if not success(actual) or actual["text"] != oid:
+				break
+			return run(root, ["stash", "pop" if action == "stash_pop" else "apply", "--", selected])
+	return failure("The stash list changed. Refresh and select the intended stash again.")
 
 static func valid_remote(url: String) -> bool:
 	if url.is_empty() or url.begins_with("-") or url.contains(" ") or url.contains("\n") or url.contains("\r") or url.contains("?") or url.contains("#"):
@@ -336,6 +392,15 @@ static func perform(root: String, action: String, data: Dictionary) -> Dictionar
 			result = run(root, ["pull", "--rebase" if action == "rebase" else "--no-edit"])
 	elif action == "fetch":
 		result = run(root, ["fetch", "--all", "--prune"])
+	elif action in ["branch_switch", "branch_create", "branch_delete"]:
+		result = branch_action(root, action, data, before)
+	elif action in ["stash", "stash_pop", "stash_apply"]:
+		result = stash_action(root, action, data, before)
+	elif action == "push_tags":
+		if str(before.get("origin", "")).is_empty():
+			result = failure("No origin configured. Add a remote first.")
+		else:
+			result = run(root, ["push", "origin", "--tags"])
 	else:
 		result = {"code": 1, "text": "Unknown action."}
 	return {"result": result, "state": snapshot(root)}
