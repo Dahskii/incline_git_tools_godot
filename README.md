@@ -28,3 +28,5 @@ Settings are project-local (user://incline_git_tools_ui.cfg). Ignore-rule supple
 
 The add-on includes Documentation/UserGuide.pdf and LICENSE.txt. See RELEASE_CHECKLIST.md for test coverage and remaining compatibility checks. The repository has not been made public or a release published.
 
+
+Download the standalone package at [dist/InclineGitTools-Godot-1.0.0.zip](dist/InclineGitTools-Godot-1.0.0.zip). Extract at your Godot project root. The archive contains only the add-on folder, source, UID sidecars, PDF guide and MIT license.
