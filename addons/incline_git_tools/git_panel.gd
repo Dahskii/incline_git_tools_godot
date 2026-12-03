@@ -5,12 +5,20 @@ extends VBoxContainer
 
 signal files_changed
 const Git = preload("res://addons/incline_git_tools/git_runner.gd")
-const VERSION = "0.6.0"
+const VERSION = "0.7.0"
+var default_branch_field: LineEdit
+var history_count_field: SpinBox
+var refresh_on_open: CheckButton
+var force_push_button: Button
+var force_pull_button: Button
+var discard_button: Button
+var clean_button: Button
+var ignore_button: Button
 var job_runner: RefCounted
 var cancel_transfer: Button
 var live_streamed := false
 var progress_phase := ""
-const WORKTREE_ACTIONS = ["setup", "pull", "rebase", "branch_switch", "branch_create", "stash", "stash_pop", "stash_apply"]
+const WORKTREE_ACTIONS = ["setup", "pull", "rebase", "branch_switch", "branch_create", "stash", "stash_pop", "stash_apply", "force_pull", "discard_tracked", "clean_untracked", "ignore_apply"]
 var branch_picker: OptionButton
 var branch_current: Label
 var new_branch: LineEdit
@@ -180,7 +188,7 @@ func _ready() -> void:
 	_button(secondary, "Pull (rebase)", func(): _start("rebase"))
 	_button(secondary, "Fetch", func(): _start("fetch"))
 	push_tags_button = _button(secondary, "Push tags", _confirm_push_tags)
-	_pending_button(sync_section, "Force Push (lease)", "danger")
+	force_push_button = _button(sync_section, "Force Push (lease)", func(): _confirm_danger("force_push"), "danger")
 	var branch_section := _section(sync_box, "branches", "Branches", false)
 	branch_current = Label.new()
 	branch_section.add_child(branch_current)
@@ -208,11 +216,32 @@ func _ready() -> void:
 	var history_section := _section(sync_box, "history", "History", true)
 	history_text = _text_pane(history_section, "", 130)
 	var danger_section := _section(sync_box, "danger", "Danger Zone", false, true)
-	_note(danger_section, "Warning: these commands discard work. There is no undo. Not available in this build.")
-	_pending_button(danger_section, "Force Pull (discard local changes)", "danger")
-	_pending_button(danger_section, "Discard all tracked changes", "danger")
-	_pending_button(danger_section, "Delete all untracked files", "danger")
-	var settings_section := _section(sync_box, "settings", "Settings", false)
+	_note(danger_section, "Warning: these commands discard work. There is no undo for uncommitted files. Save editor changes and review Git status first.")
+	force_pull_button = _button(danger_section, "Force Pull (discard local changes)", func(): _confirm_danger("force_pull"), "danger", 30)
+	discard_button = _button(danger_section, "Discard all tracked changes", func(): _confirm_danger("discard_tracked"), "danger")
+	clean_button = _button(danger_section, "Delete all untracked files", _preview_clean, "danger")
+	var settings_section := _section(content, "settings", "Settings", false)
+	default_branch_field = _field(settings_section, "Default branch (for Init)", "main")
+	default_branch_field.text = str(prefs.get_value("ui", "default_branch", "main"))
+	default_branch_field.text_changed.connect(func(value: String): _save_pref("default_branch", value.strip_edges()))
+	var history_row := _row(settings_section)
+	var history_label := Label.new()
+	history_label.text = "History entries shown"
+	history_row.add_child(history_label)
+	history_count_field = SpinBox.new()
+	history_count_field.min_value = 1
+	history_count_field.max_value = 200
+	history_count_field.step = 1
+	history_count_field.value = clampi(int(prefs.get_value("ui", "history_count", 12)), 1, 200)
+	history_count_field.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	history_count_field.value_changed.connect(func(value: float): _save_pref("history_count", int(value)))
+	history_row.add_child(history_count_field)
+	refresh_on_open = CheckButton.new()
+	refresh_on_open.text = "Refresh Git status on open"
+	refresh_on_open.button_pressed = bool(prefs.get_value("ui", "refresh_on_open", true))
+	refresh_on_open.toggled.connect(func(value: bool): _save_pref("refresh_on_open", value))
+	settings_section.add_child(refresh_on_open)
+	_note(settings_section, "Destructive operations always require confirmation. History count applies on the next Git status refresh.")
 	var settings_row := _row(settings_section)
 	var settings_label := Label.new()
 	settings_label.text = "Status display"
@@ -229,6 +258,9 @@ func _ready() -> void:
 	log_visible.button_pressed = bool(prefs.get_value("ui", "show_log", true))
 	log_visible.toggled.connect(_log_visibility_changed)
 	settings_section.add_child(log_visible)
+	ignore_button = _button(settings_section, "Review / Add Standard Godot Ignore Rules", func(): _start("ignore_preview"))
+	_button(settings_section, "Open Incline Studio Website", func(): OS.shell_open("https://www.inclinestudio.us.ci/"))
+	_button(settings_section, "Reset all Incline GitTools settings", _confirm_reset_settings)
 	_button(content, "Refresh Git Status", func(): _start("refresh"))
 	var scan_button := _button(content, "Refresh Godot Files", func():
 		set_filesystem_refreshing(true)
@@ -266,7 +298,10 @@ func _ready() -> void:
 	)
 	add_child(operation_confirm)
 	_apply_state()
-	_start("refresh")
+	if refresh_on_open.button_pressed:
+		_start("refresh")
+	else:
+		status_label.text = "Automatic refresh disabled. Click Refresh Git Status."
 
 # Shared layout helpers for all current and future Unity-style sections.
 func _row(parent: Container) -> HBoxContainer:
@@ -498,6 +533,7 @@ func _begin_github() -> void:
 	stage_mode.disabled = true
 	status_display.disabled = true
 	_update_branch_stash_controls()
+	_update_danger_settings()
 	_update_github_controls()
 	github_timer.start()
 	var scope := "repo" if github_requested["private"] else "public_repo"
@@ -777,7 +813,9 @@ func _run_confirmed_operation() -> void:
 	var data := confirmed_data.duplicate(true)
 	confirmed_action = ""
 	confirmed_data.clear()
-	if not action.is_empty():
+	if action == "reset_settings":
+		_reset_settings()
+	elif not action.is_empty():
 		_start(action, data)
 
 func _confirm_delete_branch() -> void:
@@ -797,6 +835,76 @@ func _restore_stash(pop: bool) -> void:
 func _confirm_push_tags() -> void:
 	_confirm_operation("Push Tags?", "Push all local Git tags to origin? Existing remote tags will not be force-updated.", "push_tags", {})
 
+# ---------- Danger Zone and settings ----------
+func _danger_context() -> Dictionary:
+	return {"branch": state.get("branch", ""), "head_oid": state.get("head_oid", ""), "origin": state.get("origin", ""),
+		"origin_oid": state.get("origin_oid", ""), "status": state.get("status", "")}
+
+func _confirm_danger(action: String) -> void:
+	var context := _danger_context()
+	var branch: String = str(context["branch"])
+	match action:
+		"force_push":
+			_confirm_operation("Force Push (lease)?", "Rewrite origin/%s to your local commit %s?\nExpected remote commit: %s\nThis can replace remote history. Git will reject if the expected remote commit changed." % [branch, str(context["head_oid"]).left(12), str(context["origin_oid"]).left(12)], action, context)
+		"force_pull":
+			_confirm_operation("Force Pull?", "Fetch origin/%s and hard-reset the current branch to it?\nLocal commits and tracked edits may be lost. Obstructing untracked files may also be removed. This cannot be undone for uncommitted files." % branch, action, context)
+		"discard_tracked":
+			_confirm_operation("Discard Tracked Changes?", "Restore staged and unstaged tracked changes to HEAD? Newly staged files may be removed. Uncommitted changes cannot be recovered by Git.", action, context)
+
+func _preview_clean() -> void:
+	_start("clean_preview", _danger_context())
+
+func _show_clean_review(review: Dictionary) -> void:
+	var preview: String = str(review["preview"])
+	# Show a bounded preview in the dialog; the complete returned list is in the log.
+	var display := preview.left(1800)
+	if preview.length() > 1800:
+		display += "\n… See command log for the full preview."
+	_confirm_operation("Delete Untracked Files?", "Permanently remove the following non-ignored untracked files and directories?\n\n%s\n\nIgnored files and nested repositories are excluded by Git. Save your work first." % display, "clean_untracked", review)
+
+func _show_ignore_review(review: Dictionary) -> void:
+	var missing: PackedStringArray = review["missing"]
+	_confirm_operation("Add Godot Ignore Rules?", "Prepend these missing rules to .gitignore?\n\n%s\n\nExisting custom rules and negations are preserved; already tracked files are not removed from Git." % "\n".join(missing), "ignore_apply", review)
+
+func _confirm_reset_settings() -> void:
+	_confirm_operation("Reset GitTools Settings?", "Restore interface and GitTools preferences to their defaults? Repository files, Git configuration and saved connection recovery URL are not changed.", "reset_settings", {})
+
+func _reset_settings() -> void:
+	if prefs.has_section("ui"):
+		prefs.erase_section("ui")
+	default_branch_field.text = "main"
+	history_count_field.value = 12
+	refresh_on_open.set_pressed_no_signal(true)
+	stage_mode.select(0)
+	status_display.select(0)
+	status_text.show()
+	log_visible.set_pressed_no_signal(true)
+	log_section.show()
+	stash_untracked.set_pressed_no_signal(false)
+	var open_defaults := ["status", "commit", "sync", "history"]
+	for key in section_buttons:
+		var heading: Button = section_buttons[key]
+		heading.button_pressed = key in open_defaults
+	prefs.save(PREFS_PATH)
+	_log("GitTools preferences reset. History count updates on the next refresh.")
+	_apply_state()
+
+func _update_danger_settings() -> void:
+	if not is_instance_valid(force_push_button):
+		return
+	var busy := worker != null or filesystem_refreshing or addon_update_pending or shutting_down or not github_phase.is_empty()
+	var ready: bool = state.get("available", false) and state.get("head", false) and not busy
+	var branch: String = str(state.get("branch", "HEAD"))
+	var origin_ready: bool = ready and branch != "HEAD" and Git.valid_remote(str(state.get("origin", "")))
+	force_push_button.disabled = not origin_ready or str(state.get("origin_oid", "")).is_empty()
+	force_pull_button.disabled = not origin_ready or state.get("status", "") == "Status unavailable."
+	discard_button.disabled = not ready or state.get("status", "") == "Status unavailable."
+	clean_button.disabled = not ready
+	ignore_button.disabled = busy or not state.get("available", false)
+	default_branch_field.editable = not busy
+	history_count_field.editable = not busy
+	refresh_on_open.disabled = busy
+
 func _confirm_setup() -> void:
 	if not Git.valid_remote(remote.text.strip_edges()):
 		_log("Enter an HTTPS or SSH URL without embedded credentials.")
@@ -815,6 +923,10 @@ func _start(action: String, data: Dictionary = {}) -> void:
 		return
 	current_action = action
 	started_at = Time.get_ticks_msec()
+	data = data.duplicate(true)
+	data["history_count"] = int(history_count_field.value)
+	if action == "setup" and not data.has("default_branch"):
+		data["default_branch"] = default_branch_field.text.strip_edges()
 	job_runner = Git.new()
 	live_streamed = false
 	progress_phase = ""
@@ -837,6 +949,7 @@ func _start(action: String, data: Dictionary = {}) -> void:
 	progress_box.show()
 	progress_label.text = _action_label(action) + "…"
 	_update_branch_stash_controls()
+	_update_danger_settings()
 	_update_github_controls()
 	set_process(true)
 
@@ -912,6 +1025,10 @@ func _process(_delta: float) -> void:
 		elif action == "stash":
 			stash_message.clear()
 	_apply_state()
+	if result.has("clean_review"):
+		_show_clean_review(result["clean_review"])
+	elif result.has("ignore_review"):
+		_show_ignore_review(result["ignore_review"])
 	if action == "setup" and state.get("head", false):
 		prefs.erase_section_key("setup", "created_url")
 		prefs.save(PREFS_PATH)
@@ -953,6 +1070,7 @@ func set_filesystem_refreshing(value: bool) -> void:
 		progress_label.text = "Refreshing Godot project files…"
 		progress_box.show()
 		_update_branch_stash_controls()
+		_update_danger_settings()
 		_update_github_controls()
 	else:
 		progress_box.hide()
@@ -973,6 +1091,7 @@ func mark_update_pending() -> void:
 	status_label.text = "GitTools updated. Save your work and reopen the project to activate the new version."
 	_log("Git operation finished. GitTools scripts changed on disk; automatic self-reload skipped. Reopen the project before using GitTools again.")
 	_update_branch_stash_controls()
+	_update_danger_settings()
 	_update_github_controls()
 
 func _action_label(action: String) -> String:
@@ -992,6 +1111,13 @@ func _action_label(action: String) -> String:
 		"stash_pop": return "Restoring and popping stash"
 		"stash_apply": return "Applying stash"
 		"push_tags": return "Pushing tags"
+		"force_push": return "Force pushing with lease"
+		"force_pull": return "Fetching before hard reset"
+		"discard_tracked": return "Restoring tracked files"
+		"clean_preview": return "Previewing untracked files"
+		"clean_untracked": return "Deleting non-ignored untracked files"
+		"ignore_preview": return "Reviewing ignore rules"
+		"ignore_apply": return "Adding Godot ignore rules"
 		_: return "Running Git"
 
 func _update_summary() -> void:
@@ -1037,13 +1163,14 @@ func _apply_state() -> void:
 	_update_summary()
 	status_text.visible = status_display.selected == 0
 	for button in controls:
-		button.disabled = not available and button.text not in ["Refresh Git Status", "Refresh Godot Files", "Clear Log"]
+		button.disabled = not available and button.text not in ["Refresh Git Status", "Refresh Godot Files", "Clear Log", "Open Incline Studio Website", "Reset all Incline GitTools settings"]
 	for field in [remote, author, email, message]:
 		field.editable = true
 	stage_mode.disabled = false
 	status_display.disabled = false
 	_refresh_branch_stash_lists()
 	_update_branch_stash_controls()
+	_update_danger_settings()
 	_update_github_controls()
 
 func _log(value: String) -> void:

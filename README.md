@@ -1,6 +1,6 @@
 # Incline GitTools for Godot
 
-Independent MIT-licensed Godot 4 editor add-on, written in GDScript. Development milestone 0.6.0, not a release. The Unity edition is separate.
+Independent MIT-licensed Godot 4 editor add-on, written in GDScript. Development milestone 0.7.0, not a release. The Unity edition is separate.
 
 ## Test
 Open project.godot in Godot 4.4 or newer (standard or .NET editor). Install Git 2.28+ and configure Git Credential Manager or SSH. In Project > Project Settings > Plugins, enable Incline GitTools, then open the Incline GitTools bottom panel. For installation elsewhere, copy only addons/incline_git_tools.
@@ -9,7 +9,7 @@ Use a disposable Godot project and test remote. The first build includes status,
 
 Git runs on a worker thread using argument arrays (no shell). The editor stays responsive while operations run, but disabling the plugin or closing the editor can wait for the worker; no cancellation/live transfer progress yet. Git's configured credential helper may prompt. Do not enter secrets in remote URLs. Save open scenes before pulling; Godot may request reload of externally modified scenes. The author successfully loaded v0.1.0 in Godot 4.7.2 Mono and inspected a non-empty remote. The author reports v0.2.0 connected successfully to the existing remote in Godot 4.7.2 Mono. v0.3.0 adds Unity-style collapsible sections, themed action buttons, a scrolling layout, status summaries, project-local UI preferences and an indeterminate progress bar. Unimplemented actions remain disabled. UI preferences are stored in user://incline_git_tools_ui.cfg. True transfer percentages and cancellation are still pending. The Git backend is unchanged. v0.3.0 requires runtime verification.
 
-Next milestones: destructive controls with confirmations, settings parity, cross-platform process testing, docs and packaging. Do not distribute as v1.0.0 yet.
+Next milestones: release hardening and cross-platform process testing, docs and packaging. Do not distribute as v1.0.0 yet.
 
 License: MIT. See LICENSE.txt inside the addon.
 
@@ -24,3 +24,6 @@ The author reports successful repository creation and normal operation in v0.4.1
 
 ### Live Git transfer progress (0.6.0)
 All eight v0.5.0 runtime checks were reported successful by the author. On Godot 4.6+, fetch/push/pull use non-blocking stdout and stderr pipes on the existing worker thread, with Git --progress, phase percentages, transfer speeds when Git reports them, elapsed time and live non-progress messages. Percentages describe the current Git phase rather than total operation progress. Godot 4.4/4.5 retain the tested OS.execute path because earlier process exit-code handling has known platform issues. The Cancel Transfer button appears only during active Windows fetch/push commands, where the worker can request termination of the spawned Git process tree using taskkill. Cancellation does not promise rollback: commits, refs or remote updates may already exist. Pull (potential merge/rebase), local file operations, remote inspection and other platforms remain non-interruptible in this milestone. Closing the editor can still wait for such commands. No automatic self-reload is used. Test v0.6.0 in a disposable repository before distribution; runtime validation has not yet been performed.
+
+### Danger Zone and settings (0.7.0)
+The author reports all nine v0.6.0 runtime tests passed, including transfer progress, Windows push cancellation and retry. v0.7.0 adds explicit-lease force push to the current branch on origin, force pull (fetch first, then hard reset), tracked restoration, and a dry-run review before non-ignored untracked cleanup. Destructive confirmations are mandatory; ignored files and nested Git directories are excluded by ordinary Git clean rules. A force pull can still remove obstructing untracked files. These actions can permanently lose uncommitted work: use a disposable project for testing. Status checks do not guarantee isolation against concurrent external edits. The settings panel now includes a default initial branch, history length (1–200), refresh on open, review/add Godot ignore rules, website link and reset. Existing ignore rules are preserved byte-for-byte after the new standard rules, including negation order, BOM and line endings; tracked files are not untracked. Settings reset does not alter Git config or pending repository connection recovery. v0.7.0 has not been runtime tested.

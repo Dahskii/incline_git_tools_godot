@@ -6,6 +6,8 @@ extends RefCounted
 var _mutex := Mutex.new()
 var _live: Dictionary = {"phase": "", "percent": -1, "speed": "", "lines": [], "can_cancel": false, "cancel_requested": false}
 var _cancel := false
+var _history_count := 12
+const IGNORE_RULES = ["/.godot/", "/.import/", "/.mono/", "/export_presets.cfg.local", "/mono_crash.*", ".DS_Store", "Thumbs.db"]
 
 func progress_snapshot() -> Dictionary:
 	_mutex.lock()
@@ -199,13 +201,17 @@ func snapshot(root: String) -> Dictionary:
 	var upstream := run(root, ["rev-parse", "--abbrev-ref", "@{u}"])
 	var origin := run(root, ["remote", "get-url", "origin"])
 	var status := run(root, ["status", "--porcelain=v1", "-b"])
-	var history := run(root, ["log", "--oneline", "-n", "12"])
+	var history := run(root, ["log", "--oneline", "-n", str(_history_count)])
 	var branches := run(root, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"])
 	var stashes := run(root, ["stash", "list", "--format=%gd%x09%H%x09%gs"])
+	var tracked_origin := {"code": 1, "text": ""}
+	if success(branch) and success(origin):
+		tracked_origin = run(root, ["rev-parse", "--verify", "refs/remotes/origin/" + str(branch["text"]) + "^{commit}"])
 	var author := run(root, ["var", "GIT_AUTHOR_IDENT"])
 	var committer := run(root, ["var", "GIT_COMMITTER_IDENT"])
 	return {"available": true, "repo": true, "head": success(head), "branch": branch["text"] if success(branch) else "HEAD",
 		"upstream": upstream["text"] if success(upstream) else "", "origin": origin["text"] if success(origin) else "",
+		"head_oid": head["text"] if success(head) else "", "origin_oid": tracked_origin["text"] if success(tracked_origin) else "",
 		"status": status["text"] if success(status) else "Status unavailable.", "history": history["text"] if success(history) else "",
 		"branches": str(branches["text"]).split("\n", false) if success(branches) else PackedStringArray(),
 		"stashes": parse_stashes(str(stashes["text"])) if success(stashes) else [],
@@ -386,7 +392,10 @@ func prepare(root: String, data: Dictionary) -> Dictionary:
 			return result
 		if not str(result["text"]).is_empty():
 			return failure("Local unborn repository already has staged files. Unstage or review them before connecting.")
-	var target := "main"
+	var preferred: String = str(data.get("default_branch", "main")).strip_edges()
+	if not valid_branch(root, preferred):
+		return failure("Invalid default branch in Settings.")
+	var target := preferred
 	var revision := ""
 	var plan: Dictionary = {}
 	if data.has("revision"):
@@ -417,8 +426,8 @@ func prepare(root: String, data: Dictionary) -> Dictionary:
 		if not str(remote["text"]).is_empty():
 			if default_branch in heads:
 				target = default_branch
-			elif "main" in heads:
-				target = "main"
+			elif preferred in heads:
+				target = preferred
 			elif heads.size() == 1:
 				target = heads[0]
 			else:
@@ -512,7 +521,137 @@ func prepare(root: String, data: Dictionary) -> Dictionary:
 		pushed["text"] = "Preserved remote history; imported %d missing file(s), kept %d differing local file(s).\n%s" % [plan["missing"].size(), plan["conflicts"].size(), pushed["text"]]
 	return pushed
 
+# Explicitly bound to the branch, commit and remote shown in confirmation.
+func danger_action(root: String, action: String, data: Dictionary, state: Dictionary) -> Dictionary:
+	var branch: String = str(state.get("branch", "HEAD"))
+	if branch != data.get("branch", "") or state.get("head_oid", "") != data.get("head_oid", ""):
+		return failure("Branch or HEAD changed since confirmation. Refresh and review again.")
+	if action == "discard_tracked":
+		if state.get("status", "") != data.get("status", "") or state.get("status", "") == "Status unavailable.":
+			return failure("Working tree status changed or is unavailable. Refresh and confirm again.")
+		return run(root, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
+	if action == "clean_preview":
+		var preview := run(root, ["clean", "-nd"])
+		if success(preview) and not str(preview["text"]).is_empty():
+			preview["clean_review"] = {"branch": branch, "head_oid": state["head_oid"], "preview": preview["text"]}
+		elif success(preview):
+			preview["text"] = "No non-ignored untracked files to remove."
+		return preview
+	if action == "clean_untracked":
+		var preview := run(root, ["clean", "-nd"])
+		if not success(preview):
+			return preview
+		if str(preview["text"]).is_empty() or preview["text"] != data.get("preview", ""):
+			return failure("Untracked-file preview changed. Review again before deleting.")
+		# No -x or second -f: preserve ignored files and nested repositories.
+		return run(root, ["clean", "-fd"])
+	if branch == "HEAD" or not valid_branch(root, branch):
+		return failure("Select a local branch first.")
+	if state.get("origin", "") != data.get("origin", "") or not valid_remote(str(state.get("origin", ""))):
+		return failure("Origin changed or is unsupported. Refresh and review again.")
+	var remote_ref := "refs/heads/" + branch
+	var tracking_ref := "refs/remotes/origin/" + branch
+	if action == "force_push":
+		var expected: String = str(data.get("origin_oid", ""))
+		if expected.is_empty() or state.get("origin_oid", "") != expected:
+			return failure("Remote-tracking commit changed or is missing. Fetch, review, then confirm again.")
+		# Exact lease and exact destination; never force every configured ref.
+		return run(root, ["push", "--force-with-lease=" + remote_ref + ":" + expected, "origin", str(data["head_oid"]) + ":" + remote_ref])
+	if action == "force_pull":
+		if state.get("status", "") == "Status unavailable." or state.get("status", "") != data.get("status", ""):
+			return failure("Working tree status changed or is unavailable. Refresh and review again.")
+		var fetched := run(root, ["fetch", "--no-tags", "origin", "+" + remote_ref + ":" + tracking_ref])
+		if not success(fetched):
+			return fetched
+		# A late cancel request must not proceed to the destructive step.
+		_set_phase("Checking before reset")
+		if _is_cancelled():
+			return {"code": 130, "text": "Force pull stopped after fetch; no hard reset was performed."}
+		var after := snapshot(root)
+		if after.get("branch", "") != branch or after.get("head_oid", "") != data["head_oid"] or after.get("origin", "") != data["origin"] or after.get("status", "") == "Status unavailable.":
+			return failure("Repository changed during fetch. Hard reset skipped.")
+		# Compare the worktree lines, excluding the branch's ahead/behind summary.
+		var initial_status: String = str(state["status"])
+		var latest_status: String = str(after["status"])
+		if initial_status.get_slice("\n", 0).begins_with("##"):
+			initial_status = initial_status.substr(initial_status.find("\n") + 1) if initial_status.contains("\n") else ""
+		if latest_status.get_slice("\n", 0).begins_with("##"):
+			latest_status = latest_status.substr(latest_status.find("\n") + 1) if latest_status.contains("\n") else ""
+		if initial_status != latest_status:
+			return failure("Working tree status changed during fetch. Hard reset skipped.")
+		var target := run(root, ["rev-parse", "--verify", tracking_ref + "^{commit}"])
+		if not success(target):
+			return target
+		return run(root, ["reset", "--hard", str(target["text"])])
+	return failure("Unknown destructive action.")
+
+func ignore_plan(root: String) -> Dictionary:
+	var dir := DirAccess.open(root)
+	if dir == null or dir.is_link(".gitignore") or DirAccess.dir_exists_absolute(root.path_join(".gitignore")):
+		return failure(".gitignore is a linked or invalid path; it will not be edited.")
+	var path := root.path_join(".gitignore")
+	var exists := FileAccess.file_exists(path)
+	var bytes := PackedByteArray()
+	if exists:
+		var file := FileAccess.open(path, FileAccess.READ)
+		if file == null or file.get_length() > 1024 * 1024:
+			return failure("Cannot safely read .gitignore (maximum 1 MiB).")
+		bytes = file.get_buffer(file.get_length())
+		file.close()
+	var bom := bytes.size() >= 3 and bytes[0] == 239 and bytes[1] == 187 and bytes[2] == 191
+	var content := bytes.slice(3) if bom else bytes
+	var text := content.get_string_from_utf8()
+	if text.to_utf8_buffer() != content or text.contains(String.chr(0)):
+		return failure(".gitignore is not valid UTF-8 text.")
+	var rules := text.replace("\r\n", "\n").split("\n")
+	var missing := PackedStringArray()
+	for rule in IGNORE_RULES:
+		if rule not in rules:
+			missing.append(rule)
+	return {"code": 0, "text": "", "missing": missing, "bytes": bytes, "exists": exists, "bom": bom,
+		"newline": "\r\n" if text.contains("\r\n") else "\n"}
+
+func supplement_ignore(root: String, data: Dictionary) -> Dictionary:
+	var plan := ignore_plan(root)
+	if not success(plan):
+		return plan
+	if data.get("bytes", PackedByteArray()) != plan["bytes"] or data.get("exists", false) != plan["exists"] or data.get("missing", PackedStringArray()) != plan["missing"]:
+		return failure(".gitignore changed since review. Review again.")
+	var missing: PackedStringArray = plan["missing"]
+	if missing.is_empty():
+		return {"code": 0, "text": "Standard Godot ignore rules are already present."}
+	var newline: String = plan["newline"]
+	var original: PackedByteArray = plan["bytes"]
+	var updated := PackedByteArray([239, 187, 191]) if plan["bom"] else PackedByteArray()
+	updated.append_array(("# Incline GitTools: standard Godot ignores" + newline + newline.join(missing) + newline + newline).to_utf8_buffer())
+	updated.append_array(original.slice(3) if plan["bom"] else original)
+	# Stage a same-directory replacement and verify the bytes before rename.
+	# Existing custom rules (including negations) retain their exact order.
+	var path := root.path_join(".gitignore")
+	var temporary := root.path_join(".gitignore.incline-" + str(Time.get_ticks_usec()) + "-" + str(randi()) + ".tmp")
+	if FileAccess.file_exists(temporary) or DirAccess.dir_exists_absolute(temporary):
+		return failure("Temporary ignore file already exists. Retry.")
+	var file := FileAccess.open(temporary, FileAccess.WRITE)
+	if file == null:
+		return failure("Unable to prepare .gitignore update.")
+	file.store_buffer(updated)
+	file.flush()
+	file.close()
+	if FileAccess.get_file_as_bytes(temporary) != updated:
+		DirAccess.remove_absolute(temporary)
+		return failure("Could not verify temporary .gitignore. Original unchanged.")
+	var latest := ignore_plan(root)
+	if not success(latest) or latest["bytes"] != original or latest["exists"] != plan["exists"]:
+		DirAccess.remove_absolute(temporary)
+		return failure(".gitignore changed during update. Original unchanged.")
+	var error := DirAccess.rename_absolute(temporary, path)
+	if error != OK:
+		DirAccess.remove_absolute(temporary)
+		return failure("Unable to replace .gitignore; original was not intentionally removed.")
+	return {"code": 0, "text": "Added %d standard ignore rules; existing rules preserved. Already tracked files are not untracked." % missing.size()}
+
 func perform(root: String, action: String, data: Dictionary) -> Dictionary:
+	_history_count = clampi(int(data.get("history_count", 12)), 1, 200)
 	var result: Dictionary = {"code": 0, "text": ""}
 	var before := snapshot(root)
 	if action == "refresh":
@@ -521,6 +660,16 @@ func perform(root: String, action: String, data: Dictionary) -> Dictionary:
 		result = {"code": 1, "text": before["message"]}
 	elif action == "setup":
 		result = prepare(root, data)
+	elif action == "ignore_preview":
+		var plan := ignore_plan(root)
+		if not success(plan):
+			result = plan
+		elif plan["missing"].is_empty():
+			result = {"code": 0, "text": "All standard Godot ignore rules are already present."}
+		else:
+			result = {"code": 0, "text": "Review missing ignore rules.", "ignore_review": plan}
+	elif action == "ignore_apply":
+		result = supplement_ignore(root, data)
 	elif not before.get("repo", false):
 		result = {"code": 1, "text": "No project repository."}
 	elif action == "identity":
@@ -549,6 +698,8 @@ func perform(root: String, action: String, data: Dictionary) -> Dictionary:
 			result = push(root, before)
 	elif action == "push":
 		result = push(root, before)
+	elif action in ["force_pull", "force_push", "discard_tracked", "clean_preview", "clean_untracked"]:
+		result = danger_action(root, action, data, before)
 	elif action == "pull" or action == "rebase":
 		if str(before["upstream"]).is_empty():
 			result = {"code": 1, "text": "No upstream. Push the branch first."}
