@@ -1,0 +1,9 @@
+; Minimal development project for Incline GitTools
+config_version=5
+
+[application]
+config/name="Incline GitTools Godot Development"
+config/features=PackedStringArray("4.4", "GL Compatibility")
+
+[rendering]
+renderer/rendering_method="gl_compatibility"

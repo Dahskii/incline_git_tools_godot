@@ -1,0 +1,7 @@
+# Godot generated files
+/.godot/
+/.import/
+/.mono/
+/mono_crash.*
+.DS_Store
+Thumbs.db
