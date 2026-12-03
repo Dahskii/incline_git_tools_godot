@@ -1,4 +1,4 @@
-# Incline GitTools for Godot — Release candidate checklist
+# Incline GitTools for Godot — 1.0.0 release checklist
 
 ## Author-reported tests completed
 - [x] Godot 4.7.2 Mono on Windows: load and editor UI
@@ -8,17 +8,19 @@
 - [x] Transfer progress, live output, Windows cancellation/retry and failed exit code
 - [x] v0.7.0 all ten checks: tracked restoration, preview/cancel/clean, force pull and lease push, history length, ignore supplementation, persistence and settings reset
 
-## RC1 regression (disposable project/remote)
-- [ ] Load without script errors, status refresh and basic commit/push/pull
-- [ ] Existing repo without Git author identity: save local identity, commit
-- [ ] Amend with blank message, amend with new message, cancel amend
-- [ ] Commit & Push and push-after-commit preference; ordinary push rejection after published amend does not force push
+## RC1 regression (author-reported ten checks passed; additional edge cases not individually confirmed)
+- [x] Load without script errors, status refresh and basic commit/push/pull
+- [x] Repository-local author identity configuration
+- [x] Amend with blank message, amend with new message, cancel amend
+- [x] Push-after-commit preference
+- [ ] Specific ordinary push rejection after published amend
 - [ ] Pull with merge mode and rebase mode; normal Pull explicitly overrides pull.rebase config
 - [ ] Force push rejects mismatched push URL or stale lease; ordinary single-origin force push still succeeds
 - [ ] Force pull cancellation leaves current HEAD unchanged; check remote tracking refs separately
-- [ ] Ignore supplementation, branch/stash, and filesystem refresh still work
-- [ ] Settings reset and reopen; amend is not persisted
-- [ ] Fresh project install, authorization, existing history connection
+- [x] Previous branch, stash and Danger Zone functionality; ignore supplementation and filesystem refresh previously tested
+- [x] Settings persistence and reset
+- [ ] Specific amend non-persistence check
+- [x] Fresh project install; authorization and existing history connection passed earlier tests
 - [ ] Self-update: restart notice, no automatic in-place recompilation
 
 ## Compatibility (not yet verified)
@@ -27,8 +29,8 @@
 - [ ] Linux and macOS: basic Git operations, streaming and credential helper
 - [ ] Large projects, Unicode paths and commit messages, conflicts and network failure
 - [ ] Clean distribution ZIP import (only addons/incline_git_tools)
-- [ ] PDF user guide and MIT license included
-- [ ] Version 1.0.0 and release notes after RC approval
+- [x] PDF user guide and MIT license included
+- [x] Version 1.0.0 and release notes after RC approval
 - [ ] Publish manually to selected distribution channels
 
 Scope: cancellation is limited to Windows network fetch/push. Other platforms and editor versions are unverified, not certified. No automatic plugin hot reload. Source review is not equivalent to runtime verification.

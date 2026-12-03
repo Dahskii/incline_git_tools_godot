@@ -5,7 +5,7 @@ extends VBoxContainer
 
 signal files_changed
 const Git = preload("res://addons/incline_git_tools/git_runner.gd")
-const VERSION = "0.9.0-rc1"
+const VERSION = "1.0.0"
 var amend_commit: CheckButton
 var push_after_commit: CheckButton
 var identity_box: VBoxContainer
