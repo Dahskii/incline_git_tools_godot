@@ -1,14 +1,178 @@
 @tool
 extends RefCounted
 
-# No shell, no command interpolation. All Git work runs in a worker thread.
-static func run(root: String, args: Array) -> Dictionary:
-	var argv := PackedStringArray(["-C", root, "-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=never", "-c", "core.quotepath=false"])
+# Each editor operation owns a runner. Only the worker touches process
+# handles; the main thread reads copies of progress under this mutex.
+var _mutex := Mutex.new()
+var _live: Dictionary = {"phase": "", "percent": -1, "speed": "", "lines": [], "can_cancel": false, "cancel_requested": false}
+var _cancel := false
+
+func progress_snapshot() -> Dictionary:
+	_mutex.lock()
+	var copy := _live.duplicate(true)
+	_live["lines"] = []
+	_mutex.unlock()
+	return copy
+
+func request_cancel() -> void:
+	_mutex.lock()
+	if _live["can_cancel"]:
+		_cancel = true
+		_live["cancel_requested"] = true
+	_mutex.unlock()
+
+func _is_cancelled() -> bool:
+	_mutex.lock()
+	var value := _cancel
+	_mutex.unlock()
+	return value
+
+func _set_phase(phase: String, cancellable: bool = false) -> void:
+	_mutex.lock()
+	_live["phase"] = phase
+	_live["percent"] = -1
+	_live["speed"] = ""
+	_live["can_cancel"] = cancellable and not _cancel
+	_mutex.unlock()
+
+func _publish_line(line: String, regex: RegEx, speed_regex: RegEx) -> void:
+	var clean := line.strip_edges()
+	if clean.is_empty():
+		return
+	var matched := regex.search(clean)
+	var speed_match := speed_regex.search(clean)
+	_mutex.lock()
+	if matched != null:
+		var phase: String = matched.get_string(1).strip_edges()
+		if phase != _live["phase"]:
+			_live["speed"] = ""
+		_live["phase"] = phase
+		_live["percent"] = clampi(int(matched.get_string(2)), 0, 100)
+		if speed_match != null:
+			_live["speed"] = speed_match.get_string(1)
+	else:
+		var lines: Array = _live["lines"]
+		lines.append(clean.left(4096))
+		if lines.size() > 200:
+			lines.pop_front()
+	_mutex.unlock()
+
+# Preserve bytes across reads (including multibyte UTF-8) and recognize
+# both CR progress updates and newline-terminated command output.
+func _consume(bytes: PackedByteArray, pending: PackedByteArray, regex: RegEx, speed_regex: RegEx) -> PackedByteArray:
+	pending.append_array(bytes)
+	var start := 0
+	for i in range(pending.size()):
+		if pending[i] == 10 or pending[i] == 13:
+			if i > start:
+				_publish_line(pending.slice(start, i).get_string_from_utf8(), regex, speed_regex)
+			start = i + 1
+	if start > 0:
+		pending = pending.slice(start)
+	if pending.size() > 65536:
+		_publish_line(pending.get_string_from_utf8(), regex, speed_regex)
+		pending.clear()
+	return pending
+
+func _arguments(root: String, args: Array) -> PackedStringArray:
+	var argv := PackedStringArray(["-C", root, "-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=never", "-c", "core.quotepath=false", "-c", "color.ui=false"])
 	for arg in args:
 		argv.append(str(arg))
+	return argv
+
+func run(root: String, args: Array) -> Dictionary:
+	var command: String = str(args[0])
+	# Only network commands use the new transport. Keep exact exit-code
+	# and output behavior for all existing plumbing and local mutations.
+	if command in ["fetch", "push", "pull"]:
+		var version := Engine.get_version_info()
+		if int(version["major"]) > 4 or int(version["minor"]) >= 6:
+			return _stream(root, args)
+	_set_phase("Git " + command)
 	var output: Array = []
-	var code := OS.execute("git", argv, output, true, false)
+	var code := OS.execute("git", _arguments(root, args), output, true, false)
 	return {"code": code, "text": "".join(PackedStringArray(output)).strip_edges()}
+
+func _stream(root: String, args: Array) -> Dictionary:
+	var command: String = str(args[0])
+	var network_args := args.duplicate()
+	network_args.insert(1, "--progress")
+	# Windows supports terminating the launched process tree. On other
+	# platforms and during pull (which may merge/rebase), do not kill Git.
+	var cancellable := OS.get_name() == "Windows" and command in ["fetch", "push"]
+	_set_phase("Git " + command, false)
+	var child := OS.execute_with_pipe("git", _arguments(root, network_args), false)
+	if child.is_empty():
+		return failure("Could not launch Git with redirected pipes.")
+	var pid: int = child["pid"]
+	var stdout: FileAccess = child["stdio"]
+	var stderr: FileAccess = child["stderr"]
+	var percent_regex := RegEx.new()
+	percent_regex.compile("(?i)^(?:remote:\\s*)?([^:]+):\\s*(\\d{1,3})%")
+	var speed_regex := RegEx.new()
+	speed_regex.compile("([0-9.,]+\\s*(?:[KMGT]i?B|B)/s)")
+	var out_pending := PackedByteArray()
+	var err_pending := PackedByteArray()
+	var out_tail := PackedByteArray()
+	var err_tail := PackedByteArray()
+	var killed := false
+	var kill_failed := false
+	var quiet_reads := 0
+	var exit_seen := false
+	_set_phase("Git " + command, cancellable)
+	while true:
+		# Read both pipes even after the process exits, so final messages
+		# are not lost. Non-blocking reads never wait for a newline.
+		var out_bytes := stdout.get_buffer(8192)
+		var err_bytes := stderr.get_buffer(8192)
+		if not out_bytes.is_empty():
+			out_pending = _consume(out_bytes, out_pending, percent_regex, speed_regex)
+			out_tail.append_array(out_bytes)
+			if out_tail.size() > 131072:
+				out_tail = out_tail.slice(out_tail.size() - 131072)
+		if not err_bytes.is_empty():
+			err_pending = _consume(err_bytes, err_pending, percent_regex, speed_regex)
+			err_tail.append_array(err_bytes)
+			if err_tail.size() > 131072:
+				err_tail = err_tail.slice(err_tail.size() - 131072)
+		var running := OS.is_process_running(pid)
+		if running and cancellable and _is_cancelled() and not killed and not kill_failed:
+			# Target only the process tree launched by this operation.
+			# Git may have already updated the remote; never claim rollback.
+			var ignored: Array = []
+			var kill_code := OS.execute("taskkill.exe", PackedStringArray(["/PID", str(pid), "/T", "/F"]), ignored, true, false)
+			killed = kill_code == 0
+			kill_failed = not killed
+			_set_phase("Cancelling Git" if killed else "Cancellation unavailable; waiting for Git")
+		if not running:
+			if not exit_seen:
+				exit_seen = true
+				_mutex.lock()
+				_live["can_cancel"] = false
+				_mutex.unlock()
+			if out_bytes.is_empty() and err_bytes.is_empty():
+				quiet_reads += 1
+			else:
+				quiet_reads = 0
+			if quiet_reads >= 5:
+				break
+		OS.delay_msec(15)
+	if not out_pending.is_empty():
+		_publish_line(out_pending.get_string_from_utf8(), percent_regex, speed_regex)
+	if not err_pending.is_empty():
+		_publish_line(err_pending.get_string_from_utf8(), percent_regex, speed_regex)
+	var code := OS.get_process_exit_code(pid)
+	stdout.close()
+	stderr.close()
+	_mutex.lock()
+	_live["can_cancel"] = false
+	_mutex.unlock()
+	var output := (out_tail.get_string_from_utf8() + "\n" + err_tail.get_string_from_utf8()).strip_edges()
+	if killed:
+		return {"code": 130, "text": "Transfer interrupted. Git may have already changed local or remote refs; verify status before retrying.\n" + output}
+	if kill_failed:
+		output = "Cancellation could not be confirmed; Git was allowed to finish.\n" + output
+	return {"code": code, "text": output}
 
 static func success(result: Dictionary) -> bool:
 	return int(result["code"]) == 0
@@ -17,7 +181,7 @@ static func normalized(path: String) -> String:
 	var value := path.replace("\\", "/").simplify_path().trim_suffix("/")
 	return value.to_lower() if OS.get_name() == "Windows" else value
 
-static func snapshot(root: String) -> Dictionary:
+func snapshot(root: String) -> Dictionary:
 	var version := run(root, ["--version"])
 	if not success(version):
 		return {"available": false, "repo": false, "message": "Git not found. Install Git, restart Godot and retry."}
@@ -55,12 +219,12 @@ static func parse_stashes(output: String) -> Array:
 			entries.append({"ref": fields[0], "oid": fields[1], "label": fields[0] + ": " + fields[2]})
 	return entries
 
-static func valid_branch(root: String, name: String) -> bool:
+func valid_branch(root: String, name: String) -> bool:
 	if name.is_empty() or name.begins_with("-") or name == "HEAD" or name.contains("\n") or name.contains("\r"):
 		return false
 	return success(run(root, ["check-ref-format", "refs/heads/" + name]))
 
-static func branch_action(root: String, action: String, data: Dictionary, state: Dictionary) -> Dictionary:
+func branch_action(root: String, action: String, data: Dictionary, state: Dictionary) -> Dictionary:
 	var name: String = str(data.get("branch", ""))
 	if not valid_branch(root, name):
 		return failure("Enter a valid local branch name.")
@@ -78,7 +242,7 @@ static func branch_action(root: String, action: String, data: Dictionary, state:
 	# Git's ordinary merged-branch check is retained. Never use -D here.
 	return run(root, ["branch", "-d", "--", name])
 
-static func stash_action(root: String, action: String, data: Dictionary, state: Dictionary) -> Dictionary:
+func stash_action(root: String, action: String, data: Dictionary, state: Dictionary) -> Dictionary:
 	if action == "stash":
 		var args: Array = ["stash", "push"]
 		if bool(data.get("untracked", false)):
@@ -156,7 +320,7 @@ static func inspect_path(root: String, relative: String) -> Dictionary:
 			return failure("Local directory blocks remote file: " + relative)
 	return {"code": 0, "present": FileAccess.file_exists(current)}
 
-static func remote_plan(root: String, revision: String) -> Dictionary:
+func remote_plan(root: String, revision: String) -> Dictionary:
 	var tree := run(root, ["ls-tree", "-r", "--full-tree", revision])
 	if not success(tree):
 		return tree
@@ -191,7 +355,7 @@ static func remote_plan(root: String, revision: String) -> Dictionary:
 				conflicts.append(relative)
 	return {"code": 0, "missing": missing, "conflicts": conflicts}
 
-static func clean_index(root: String) -> Dictionary:
+func clean_index(root: String) -> Dictionary:
 	var index := run(root, ["ls-files", "--stage"])
 	if not success(index):
 		return index
@@ -204,7 +368,7 @@ static func clean_index(root: String) -> Dictionary:
 			return failure("Index contains nested Git or generated Godot data. Review it with Git before committing.")
 	return {"code": 0, "text": ""}
 
-static func prepare(root: String, data: Dictionary) -> Dictionary:
+func prepare(root: String, data: Dictionary) -> Dictionary:
 	var url: String = data["url"]
 	var before := snapshot(root)
 	if not before.get("available", false):
@@ -348,7 +512,7 @@ static func prepare(root: String, data: Dictionary) -> Dictionary:
 		pushed["text"] = "Preserved remote history; imported %d missing file(s), kept %d differing local file(s).\n%s" % [plan["missing"].size(), plan["conflicts"].size(), pushed["text"]]
 	return pushed
 
-static func perform(root: String, action: String, data: Dictionary) -> Dictionary:
+func perform(root: String, action: String, data: Dictionary) -> Dictionary:
 	var result: Dictionary = {"code": 0, "text": ""}
 	var before := snapshot(root)
 	if action == "refresh":
@@ -405,7 +569,7 @@ static func perform(root: String, action: String, data: Dictionary) -> Dictionar
 		result = {"code": 1, "text": "Unknown action."}
 	return {"result": result, "state": snapshot(root)}
 
-static func push(root: String, state: Dictionary) -> Dictionary:
+func push(root: String, state: Dictionary) -> Dictionary:
 	if state.get("branch", "HEAD") == "HEAD":
 		return {"code": 1, "text": "Switch to a local branch before pushing."}
 	if not str(state.get("upstream", "")).is_empty():
