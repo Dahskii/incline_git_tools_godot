@@ -172,8 +172,8 @@ func _stream(root: String, args: Array) -> Dictionary:
 	var output := (out_tail.get_string_from_utf8() + "\n" + err_tail.get_string_from_utf8()).strip_edges()
 	if killed:
 		return {"code": 130, "text": "Transfer interrupted. Git may have already changed local or remote refs; verify status before retrying.\n" + output}
-	if kill_failed:
-		output = "Cancellation could not be confirmed; Git was allowed to finish.\n" + output
+	if kill_failed or _is_cancelled():
+		output = "Cancellation could not be confirmed; Git was allowed to finish. Verify repository status.\n" + output
 	return {"code": code, "text": output}
 
 static func success(result: Dictionary) -> bool:
@@ -200,6 +200,7 @@ func snapshot(root: String) -> Dictionary:
 	var branch := run(root, ["symbolic-ref", "--quiet", "--short", "HEAD"])
 	var upstream := run(root, ["rev-parse", "--abbrev-ref", "@{u}"])
 	var origin := run(root, ["remote", "get-url", "origin"])
+	var push_urls := run(root, ["remote", "get-url", "--push", "--all", "origin"])
 	var status := run(root, ["status", "--porcelain=v1", "-b"])
 	var history := run(root, ["log", "--oneline", "-n", str(_history_count)])
 	var branches := run(root, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"])
@@ -212,6 +213,7 @@ func snapshot(root: String) -> Dictionary:
 	return {"available": true, "repo": true, "head": success(head), "branch": branch["text"] if success(branch) else "HEAD",
 		"upstream": upstream["text"] if success(upstream) else "", "origin": origin["text"] if success(origin) else "",
 		"head_oid": head["text"] if success(head) else "", "origin_oid": tracked_origin["text"] if success(tracked_origin) else "",
+		"push_urls": push_urls["text"] if success(push_urls) else "",
 		"status": status["text"] if success(status) else "Status unavailable.", "history": history["text"] if success(history) else "",
 		"branches": str(branches["text"]).split("\n", false) if success(branches) else PackedStringArray(),
 		"stashes": parse_stashes(str(stashes["text"])) if success(stashes) else [],
@@ -393,8 +395,6 @@ func prepare(root: String, data: Dictionary) -> Dictionary:
 		if not str(result["text"]).is_empty():
 			return failure("Local unborn repository already has staged files. Unstage or review them before connecting.")
 	var preferred: String = str(data.get("default_branch", "main")).strip_edges()
-	if not valid_branch(root, preferred):
-		return failure("Invalid default branch in Settings.")
 	var target := preferred
 	var revision := ""
 	var plan: Dictionary = {}
@@ -532,6 +532,8 @@ func danger_action(root: String, action: String, data: Dictionary, state: Dictio
 		return run(root, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
 	if action == "clean_preview":
 		var preview := run(root, ["clean", "-nd"])
+		if success(preview) and str(preview["text"]).length() > 12000:
+			return failure("Cleanup preview exceeds the review limit. Review and clean smaller sets of files with Git outside the editor.")
 		if success(preview) and not str(preview["text"]).is_empty():
 			preview["clean_review"] = {"branch": branch, "head_oid": state["head_oid"], "preview": preview["text"]}
 		elif success(preview):
@@ -553,6 +555,8 @@ func danger_action(root: String, action: String, data: Dictionary, state: Dictio
 	var tracking_ref := "refs/remotes/origin/" + branch
 	if action == "force_push":
 		var expected: String = str(data.get("origin_oid", ""))
+		if state.get("push_urls", "") != state.get("origin", "") or state.get("push_urls", "") != data.get("push_urls", ""):
+			return failure("Force push requires a single push destination identical to the fetch URL. Review origin configuration externally.")
 		if expected.is_empty() or state.get("origin_oid", "") != expected:
 			return failure("Remote-tracking commit changed or is missing. Fetch, review, then confirm again.")
 		# Exact lease and exact destination; never force every configured ref.
@@ -673,29 +677,23 @@ func perform(root: String, action: String, data: Dictionary) -> Dictionary:
 	elif not before.get("repo", false):
 		result = {"code": 1, "text": "No project repository."}
 	elif action == "identity":
-		result = run(root, ["config", "--local", "user.name", data["name"]])
-		if success(result):
-			result = run(root, ["config", "--local", "user.email", data["email"]])
+		var author_name: String = str(data.get("name", "")).strip_edges()
+		var author_email: String = str(data.get("email", "")).strip_edges()
+		if author_name.is_empty() or author_email.is_empty() or author_name.contains("\n") or author_email.contains("\n") or author_name.contains("\r") or author_email.contains("\r"):
+			result = failure("Enter a nonempty author name and email on a single line.")
+		else:
+			result = run(root, ["config", "--local", "user.name", author_name])
+			if success(result):
+				result = run(root, ["config", "--local", "user.email", author_email])
 	elif not before.get("head", false):
 		result = {"code": 1, "text": "Finish initial setup first."}
 	elif action == "commit" or action == "commit_push":
-		var stage: int = data["stage"]
-		if stage == 0:
-			result = run(root, ["add", "-A"])
-		elif stage == 1:
-			result = run(root, ["add", "-u"])
-		if success(result):
-			result = clean_index(root)
-		if success(result):
-			var staged := run(root, ["diff", "--cached", "--quiet"])
-			if staged["code"] == 1:
-				result = run(root, ["commit", "-m", data["message"]])
-			elif staged["code"] == 0:
-				result = {"code": 0, "text": "No staged changes to commit."}
-			else:
-				result = staged
+		result = commit_changes(root, data, before)
 		if success(result) and action == "commit_push":
+			var committed := result
 			result = push(root, before)
+			result["text"] = str(committed["text"]) + "\n" + str(result["text"])
+			result["commit_completed"] = true
 	elif action == "push":
 		result = push(root, before)
 	elif action in ["force_pull", "force_push", "discard_tracked", "clean_preview", "clean_untracked"]:
@@ -704,7 +702,7 @@ func perform(root: String, action: String, data: Dictionary) -> Dictionary:
 		if str(before["upstream"]).is_empty():
 			result = {"code": 1, "text": "No upstream. Push the branch first."}
 		else:
-			result = run(root, ["pull", "--rebase" if action == "rebase" else "--no-edit"])
+			result = run(root, ["pull", "--rebase"] if action == "rebase" else ["pull", "--no-rebase", "--no-edit"])
 	elif action == "fetch":
 		result = run(root, ["fetch", "--all", "--prune"])
 	elif action in ["branch_switch", "branch_create", "branch_delete"]:
@@ -719,6 +717,42 @@ func perform(root: String, action: String, data: Dictionary) -> Dictionary:
 	else:
 		result = {"code": 1, "text": "Unknown action."}
 	return {"result": result, "state": snapshot(root)}
+
+func commit_changes(root: String, data: Dictionary, state: Dictionary) -> Dictionary:
+	if not state.get("identity", false):
+		return failure("Save your Git author name and email before committing.")
+	var amend: bool = bool(data.get("amend", false))
+	var message: String = str(data.get("message", "")).strip_edges()
+	if not amend and message.is_empty():
+		return failure("Enter a commit message.")
+	if amend:
+		if state.get("head_oid", "") != data.get("head_oid", "") or state.get("branch", "") != data.get("branch", ""):
+			return failure("HEAD changed since amend confirmation. Refresh and confirm again.")
+		if state.get("branch", "") == "HEAD":
+			return failure("Switch to a local branch before amending.")
+	var result: Dictionary = {"code": 0, "text": ""}
+	var stage := int(data.get("stage", 0))
+	if stage == 0:
+		result = run(root, ["add", "-A"])
+	elif stage == 1:
+		result = run(root, ["add", "-u"])
+	elif stage != 2:
+		return failure("Invalid staging mode.")
+	if not success(result):
+		return result
+	result = clean_index(root)
+	if not success(result):
+		return result
+	if amend:
+		if message.is_empty():
+			return run(root, ["commit", "--amend", "--no-edit"])
+		return run(root, ["commit", "--amend", "-m", message])
+	var staged := run(root, ["diff", "--cached", "--quiet"])
+	if staged["code"] == 1:
+		return run(root, ["commit", "-m", message])
+	if staged["code"] == 0:
+		return {"code": 0, "text": "No staged changes to commit."}
+	return staged
 
 func push(root: String, state: Dictionary) -> Dictionary:
 	if state.get("branch", "HEAD") == "HEAD":

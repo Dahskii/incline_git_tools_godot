@@ -5,7 +5,14 @@ extends VBoxContainer
 
 signal files_changed
 const Git = preload("res://addons/incline_git_tools/git_runner.gd")
-const VERSION = "0.7.0"
+const VERSION = "0.9.0-rc1"
+var amend_commit: CheckButton
+var push_after_commit: CheckButton
+var identity_box: VBoxContainer
+var identity_name: LineEdit
+var identity_email: LineEdit
+var commit_button: Button
+var commit_push_button: Button
 var default_branch_field: LineEdit
 var history_count_field: SpinBox
 var refresh_on_open: CheckButton
@@ -169,6 +176,12 @@ func _ready() -> void:
 	status_section.add_child(summary_label)
 	status_text = _text_pane(status_section, "", 100)
 	var commit_section := _section(sync_box, "commit", "Commit", true)
+	identity_box = VBoxContainer.new()
+	commit_section.add_child(identity_box)
+	_note(identity_box, "Git requires an author name and email. These are saved only to this repository.")
+	identity_name = _field(identity_box, "Author name", "")
+	identity_email = _field(identity_box, "Author email", "")
+	_button(identity_box, "Save Git identity", _save_identity)
 	message = _field(commit_section, "Commit message", "")
 	stage_mode = OptionButton.new()
 	stage_mode.add_item("Stage all (add -A)")
@@ -177,9 +190,23 @@ func _ready() -> void:
 	stage_mode.select(clampi(int(prefs.get_value("ui", "stage_mode", 0)), 0, 2))
 	stage_mode.item_selected.connect(func(index: int): _save_pref("stage_mode", index))
 	commit_section.add_child(stage_mode)
+	amend_commit = CheckButton.new()
+	amend_commit.text = "Amend last commit"
+	# Do not persist an opt-in that rewrites history.
+	commit_section.add_child(amend_commit)
+	push_after_commit = CheckButton.new()
+	push_after_commit.text = "Push after commit"
+	push_after_commit.button_pressed = bool(prefs.get_value("ui", "push_after_commit", false))
+	commit_section.add_child(push_after_commit)
 	var commits := _row(commit_section)
-	_button(commits, "Commit", func(): _commit(false), "normal", 30)
-	_button(commits, "Commit & Push", func(): _commit(true), "accent", 30)
+	commit_button = _button(commits, "Commit", func(): _commit(push_after_commit.button_pressed), "normal", 30)
+	commit_push_button = _button(commits, "Commit & Push", func(): _commit(true), "accent", 30)
+	push_after_commit.toggled.connect(func(value: bool):
+		_save_pref("push_after_commit", value)
+		_update_commit_controls()
+	)
+	amend_commit.toggled.connect(func(_value: bool): _update_commit_controls())
+	message.text_changed.connect(func(_value: String): _update_commit_controls())
 	var sync_section := _section(sync_box, "sync", "Push / Pull", true)
 	var sync := _row(sync_section)
 	_button(sync, "Pull", func(): _start("pull"), "normal", 32)
@@ -534,6 +561,7 @@ func _begin_github() -> void:
 	status_display.disabled = true
 	_update_branch_stash_controls()
 	_update_danger_settings()
+	_update_commit_controls()
 	_update_github_controls()
 	github_timer.start()
 	var scope := "repo" if github_requested["private"] else "public_repo"
@@ -838,7 +866,7 @@ func _confirm_push_tags() -> void:
 # ---------- Danger Zone and settings ----------
 func _danger_context() -> Dictionary:
 	return {"branch": state.get("branch", ""), "head_oid": state.get("head_oid", ""), "origin": state.get("origin", ""),
-		"origin_oid": state.get("origin_oid", ""), "status": state.get("status", "")}
+		"origin_oid": state.get("origin_oid", ""), "push_urls": state.get("push_urls", ""), "status": state.get("status", "")}
 
 func _confirm_danger(action: String) -> void:
 	var context := _danger_context()
@@ -881,6 +909,8 @@ func _reset_settings() -> void:
 	log_visible.set_pressed_no_signal(true)
 	log_section.show()
 	stash_untracked.set_pressed_no_signal(false)
+	amend_commit.set_pressed_no_signal(false)
+	push_after_commit.set_pressed_no_signal(false)
 	var open_defaults := ["status", "commit", "sync", "history"]
 	for key in section_buttons:
 		var heading: Button = section_buttons[key]
@@ -896,7 +926,7 @@ func _update_danger_settings() -> void:
 	var ready: bool = state.get("available", false) and state.get("head", false) and not busy
 	var branch: String = str(state.get("branch", "HEAD"))
 	var origin_ready: bool = ready and branch != "HEAD" and Git.valid_remote(str(state.get("origin", "")))
-	force_push_button.disabled = not origin_ready or str(state.get("origin_oid", "")).is_empty()
+	force_push_button.disabled = not origin_ready or str(state.get("origin_oid", "")).is_empty() or state.get("push_urls", "") != state.get("origin", "")
 	force_pull_button.disabled = not origin_ready or state.get("status", "") == "Status unavailable."
 	discard_button.disabled = not ready or state.get("status", "") == "Status unavailable."
 	clean_button.disabled = not ready
@@ -912,11 +942,43 @@ func _confirm_setup() -> void:
 	pending_setup = {"url": remote.text.strip_edges(), "name": author.text.strip_edges(), "email": email.text.strip_edges()}
 	confirm.popup_centered(Vector2i(520, 180))
 
+func _save_identity() -> void:
+	var name := identity_name.text.strip_edges()
+	var email_address := identity_email.text.strip_edges()
+	if name.is_empty() or email_address.is_empty():
+		_log("Enter both Git author name and email.")
+		return
+	_start("identity", {"name": name, "email": email_address})
+
+func _update_commit_controls() -> void:
+	if not is_instance_valid(commit_button):
+		return
+	var busy := worker != null or filesystem_refreshing or addon_update_pending or shutting_down or not github_phase.is_empty()
+	var ready: bool = state.get("head", false) and state.get("available", false)
+	var identity_ok: bool = state.get("identity", false)
+	identity_box.visible = ready and not identity_ok
+	identity_name.editable = not busy
+	identity_email.editable = not busy
+	amend_commit.disabled = busy or not ready or state.get("branch", "") == "HEAD"
+	push_after_commit.disabled = busy or not ready
+	commit_button.text = "Commit & Push" if push_after_commit.button_pressed else "Commit"
+	commit_push_button.visible = not push_after_commit.button_pressed
+	var allowed := ready and identity_ok and not busy and (amend_commit.button_pressed or not message.text.strip_edges().is_empty())
+	commit_button.disabled = not allowed
+	commit_push_button.disabled = not allowed
+
 func _commit(push_after: bool) -> void:
-	if message.text.strip_edges().is_empty():
+	var amend := amend_commit.button_pressed
+	if not amend and message.text.strip_edges().is_empty():
 		_log("Enter a commit message.")
 		return
-	_start("commit_push" if push_after else "commit", {"message": message.text.strip_edges(), "stage": stage_mode.selected})
+	var action := "commit_push" if push_after else "commit"
+	var data := {"message": message.text.strip_edges(), "stage": stage_mode.selected, "amend": amend,
+		"head_oid": state.get("head_oid", ""), "branch": state.get("branch", "")}
+	if amend:
+		_confirm_operation("Amend Last Commit?", "Rewrite the last commit on %s (%s)?\nLeave the message empty to keep the previous message. If already published, a later ordinary push may be rejected; no force push is automatic." % [data["branch"], str(data["head_oid"]).left(12)], action, data)
+	else:
+		_start(action, data)
 
 func _start(action: String, data: Dictionary = {}) -> void:
 	if worker != null or shutting_down or filesystem_refreshing or addon_update_pending or not github_phase.is_empty():
@@ -950,6 +1012,7 @@ func _start(action: String, data: Dictionary = {}) -> void:
 	progress_label.text = _action_label(action) + "…"
 	_update_branch_stash_controls()
 	_update_danger_settings()
+	_update_commit_controls()
 	_update_github_controls()
 	set_process(true)
 
@@ -1017,9 +1080,15 @@ func _process(_delta: float) -> void:
 	var result: Dictionary = response["result"]
 	if action != "refresh":
 		_log(("%s — exit %s\n%s" % [action, result["code"], _result_summary(str(result["text"]))]).strip_edges())
+	elif not state.get("available", false):
+		_log(str(state.get("message", "Git status unavailable.")))
+	if action in ["commit", "commit_push"] and (int(result["code"]) == 0 or result.get("commit_completed", false)):
+		message.clear()
+		amend_commit.set_pressed_no_signal(false)
 	if int(result["code"]) == 0:
-		if action in ["commit", "commit_push"]:
-			message.clear()
+		if action == "identity":
+			identity_name.clear()
+			identity_email.clear()
 		elif action == "branch_create":
 			new_branch.clear()
 		elif action == "stash":
@@ -1071,6 +1140,7 @@ func set_filesystem_refreshing(value: bool) -> void:
 		progress_box.show()
 		_update_branch_stash_controls()
 		_update_danger_settings()
+		_update_commit_controls()
 		_update_github_controls()
 	else:
 		progress_box.hide()
@@ -1092,12 +1162,14 @@ func mark_update_pending() -> void:
 	_log("Git operation finished. GitTools scripts changed on disk; automatic self-reload skipped. Reopen the project before using GitTools again.")
 	_update_branch_stash_controls()
 	_update_danger_settings()
+	_update_commit_controls()
 	_update_github_controls()
 
 func _action_label(action: String) -> String:
 	match action:
 		"setup": return "Connecting repository"
 		"refresh": return "Reading Git status"
+		"identity": return "Saving repository Git identity"
 		"commit": return "Committing changes"
 		"commit_push": return "Committing and pushing"
 		"push": return "Pushing commits"
@@ -1171,6 +1243,7 @@ func _apply_state() -> void:
 	_refresh_branch_stash_lists()
 	_update_branch_stash_controls()
 	_update_danger_settings()
+	_update_commit_controls()
 	_update_github_controls()
 
 func _log(value: String) -> void:
