@@ -3,7 +3,8 @@ extends VBoxContainer
 
 signal files_changed
 const Git = preload("res://addons/incline_git_tools/git_runner.gd")
-const VERSION = "0.3.0"
+const VERSION = "0.3.1"
+var filesystem_refreshing := false
 const PREFS_PATH = "user://incline_git_tools_ui.cfg"
 const ACCENT = Color("#355c76")
 const DANGER = Color("#703535")
@@ -144,7 +145,10 @@ func _ready() -> void:
 	log_visible.toggled.connect(_log_visibility_changed)
 	settings_section.add_child(log_visible)
 	_button(content, "Refresh Git Status", func(): _start("refresh"))
-	var scan_button := _button(content, "Refresh Godot Files", func(): files_changed.emit())
+	var scan_button := _button(content, "Refresh Godot Files", func():
+		set_filesystem_refreshing(true)
+		files_changed.emit()
+	)
 	scan_button.tooltip_text = "Ask Godot to rescan project files."
 	log_section = VBoxContainer.new()
 	content.add_child(log_section)
@@ -302,7 +306,7 @@ func _commit(push_after: bool) -> void:
 	_start("commit_push" if push_after else "commit", {"message": message.text.strip_edges(), "stage": stage_mode.selected})
 
 func _start(action: String, data: Dictionary = {}) -> void:
-	if worker != null or shutting_down:
+	if worker != null or shutting_down or filesystem_refreshing:
 		return
 	current_action = action
 	started_at = Time.get_ticks_msec()
@@ -354,8 +358,27 @@ func _process(_delta: float) -> void:
 		set_process(false)
 		return
 	if action in ["setup", "pull", "rebase"]:
+		set_filesystem_refreshing(true)
 		files_changed.emit()
 	set_process(false)
+
+# The editor plugin owns filesystem scanning; Git buttons remain blocked
+# until the scan finishes. This is separate from network progress.
+func set_filesystem_refreshing(value: bool) -> void:
+	filesystem_refreshing = value
+	if value:
+		for button in controls:
+			button.disabled = true
+		for field in [remote, author, email, message]:
+			field.editable = false
+		stage_mode.disabled = true
+		status_display.disabled = true
+		progress.indeterminate = true
+		progress_label.text = "Refreshing Godot project files…"
+		progress_box.show()
+	else:
+		progress_box.hide()
+		_apply_state()
 
 func _action_label(action: String) -> String:
 	match action:

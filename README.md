@@ -1,6 +1,6 @@
 # Incline GitTools for Godot
 
-Independent MIT-licensed Godot 4 editor add-on, written in GDScript. Development milestone 0.3.0, not a release. The Unity edition is separate.
+Independent MIT-licensed Godot 4 editor add-on, written in GDScript. Development milestone 0.3.1, not a release. The Unity edition is separate.
 
 ## Test
 Open project.godot in Godot 4.4 or newer (standard or .NET editor). Install Git 2.28+ and configure Git Credential Manager or SSH. In Project > Project Settings > Plugins, enable Incline GitTools, then open the Incline GitTools bottom panel. For installation elsewhere, copy only addons/incline_git_tools.
@@ -12,3 +12,6 @@ Git runs on a worker thread using argument arrays (no shell). The editor stays r
 Next milestones: GitHub device authorization and creation, branch/stash controls, cancellation/progress, destructive controls with confirmations, docs and packaging. Do not distribute as v1.0.0 yet.
 
 License: MIT. See LICENSE.txt inside the addon.
+
+### Filesystem refresh and plugin updates
+After setup/pull/rebase, GitTools queues a filesystem scan, waits for any current scan to finish, displays refresh progress and blocks Git actions until the new scan completes. If GitTools panel/backend scripts changed, it attempts to rebuild the panel after the scan and preserves its log and pending commit message. Project > Tools > Reload Incline GitTools also requests a rebuild. Changes to the entry-point plugin.gd itself require disabling/re-enabling the plugin or reloading the project; the bootstrap is intentionally kept stable. Install v0.3.1 once by re-enabling the plugin or reopening the project. The new reload path has not been runtime tested. It does not restart Godot, save scenes, or change global editor settings.
