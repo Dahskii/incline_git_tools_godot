@@ -1,0 +1,4 @@
+# Export only installable add-on files (Godot Asset Store).
+/** export-ignore
+/addons !export-ignore
+/addons/** !export-ignore

@@ -30,3 +30,12 @@ The add-on includes Documentation/UserGuide.pdf and LICENSE.txt. See RELEASE_CHE
 
 
 Download the standalone package at [dist/InclineGitTools-Godot-1.0.0.zip](dist/InclineGitTools-Godot-1.0.0.zip). Extract at your Godot project root. The archive contains only the add-on folder, source, UID sidecars, PDF guide and MIT license.
+
+### Godot Asset Store export
+The root .gitattributes limits Git source archives to addons/ only. Development files and dist/ (including the standalone ZIP) remain in the repository but are excluded from exported archives. To build a fresh store upload from the repository root after pulling main, run:
+
+```sh
+git archive --format=zip --output=../InclineGitTools-Godot-1.0.0-Store.zip HEAD
+```
+
+Upload that archive itself, not a ZIP of the repository or a ZIP containing another ZIP. The separate dist package remains available for other distribution channels.
