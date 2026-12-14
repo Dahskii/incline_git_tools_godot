@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1
+
+- Discover remote-only branches after Fetch or Pull and check them out with upstream tracking.
+- Exclude symbolic remote HEAD and already-tracked refs; keep deletion local-only.
+- Add Fetch Remote Branches in the branch section. Editor regression testing pending.
+
 ## 1.0.0 — 2026-12-03
 
 Initial Godot edition, MIT licensed. Includes native editor UI, existing/empty remote initialization, GitHub device authorization and repository creation, commit/amend, push/pull/rebase/fetch, tags, branches, selected stashes, live phase progress, Windows network cancellation, confirmed destructive actions, project settings and PDF user guide.

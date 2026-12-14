@@ -1,6 +1,6 @@
 # Incline GitTools for Godot
 
-Independent MIT-licensed editor add-on written in GDScript. Version 1.0.0 — first release, pending final distribution smoke test. The Unity edition is separate.
+Independent MIT-licensed editor add-on written in GDScript. Version 1.0.1 — remote branch discovery and tracking checkout update. The Unity edition is separate.
 
 ## Install and use
 
@@ -16,9 +16,11 @@ Windows / Godot 4.7.2 Mono: author-reported successful development tests through
 
 ## Features and safeguards
 
+Fetch Remote Branches in the Branches section, select a Remote entry and use Track & Switch to create a local tracking branch. If its local name already exists, Git refuses to overwrite it. Remote entries cannot be deleted through the local branch deletion button.
+
 Repository initialization preserves existing history and offers keep-local confirmation for differing overlapping files. It refuses unsupported remote links/submodules and path collisions; interrupted imports may leave files behind. GitHub device authorization uses a public client ID, temporary in-memory tokens and confirmation of account, repository name, visibility and upload. Git transport authentication is separate. Private repositories request repo scope, public repositories public_repo (GitHub Apps use configured permissions). Do not enter secrets in URLs or commit them.
 
-Commit staging options, optional amend with mandatory confirmation, repository-local identity setup, normal push, pull/rebase, fetch, tag push, local branch management and selected stash apply/pop are available. Force push uses an explicit lease and a single matching origin push/fetch destination. Force pull fetches before resetting and skips reset on failed/cancelled fetch. Destructive operations require confirmation. Untracked cleanup previews the deletion list; ignored files and nested repositories are excluded by Git's normal rules. Force pull may remove obstructing untracked files. Avoid concurrent external Git actions and edits during operations.
+Commit staging options, optional amend with mandatory confirmation, repository-local identity setup, normal push, pull/rebase, fetch, tag push, local and remote branch management and selected stash apply/pop are available. Force push uses an explicit lease and a single matching origin push/fetch destination. Force pull fetches before resetting and skips reset on failed/cancelled fetch. Destructive operations require confirmation. Untracked cleanup previews the deletion list; ignored files and nested repositories are excluded by Git's normal rules. Force pull may remove obstructing untracked files. Avoid concurrent external Git actions and edits during operations.
 
 Ordinary project changes request a filesystem scan. GitTools self-updates require reopening the project; automatic script recompilation is deliberately disabled after a reported crash. Close Godot before updating its own add-on files with Git. The editor is never automatically restarted.
 
@@ -26,16 +28,16 @@ Settings are project-local (user://incline_git_tools_ui.cfg). Ignore-rule supple
 
 ## Release preparation
 
-The add-on includes Documentation/UserGuide.pdf and LICENSE.txt. See RELEASE_CHECKLIST.md for test coverage and remaining compatibility checks. The repository has not been made public or a release published.
+The add-on includes Documentation/UserGuide.pdf and LICENSE.txt. See RELEASE_CHECKLIST.md for test coverage and remaining compatibility checks. Version 1.0.1 editor regression testing remains pending.
 
 
-Download the standalone package at [dist/InclineGitTools-Godot-1.0.0.zip](dist/InclineGitTools-Godot-1.0.0.zip). Extract at your Godot project root. The archive contains only the add-on folder, source, UID sidecars, PDF guide and MIT license.
+The previous 1.0.0 standalone package is archived at [dist/InclineGitTools-Godot-1.0.0.zip](dist/InclineGitTools-Godot-1.0.0.zip). Extract at your Godot project root. The archive contains only the add-on folder, source, UID sidecars, PDF guide and MIT license.
 
 ### Godot Asset Store export
 The root .gitattributes limits Git source archives to addons/ only. Development files and dist/ (including the standalone ZIP) remain in the repository but are excluded from exported archives. To build a fresh store upload from the repository root after pulling main, run:
 
 ```sh
-git archive --format=zip --output=../InclineGitTools-Godot-1.0.0-Store.zip HEAD
+git archive --format=zip --output=../InclineGitTools-Godot-1.0.1-Store.zip HEAD
 ```
 
 Upload that archive itself, not a ZIP of the repository or a ZIP containing another ZIP. The separate dist package remains available for other distribution channels.

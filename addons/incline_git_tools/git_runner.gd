@@ -203,7 +203,25 @@ func snapshot(root: String) -> Dictionary:
 	var push_urls := run(root, ["remote", "get-url", "--push", "--all", "origin"])
 	var status := run(root, ["status", "--porcelain=v1", "-b"])
 	var history := run(root, ["log", "--oneline", "-n", str(_history_count)])
-	var branches := run(root, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"])
+	var branch_refs := run(root, ["for-each-ref", "--format=%(refname) %(upstream)", "refs/heads/"])
+	var branches := PackedStringArray()
+	var tracked_refs: Dictionary = {}
+	if success(branch_refs):
+		for line in str(branch_refs["text"]).split("\n", false):
+			var fields := line.strip_edges().split(" ", false)
+			if fields.is_empty() or not fields[0].begins_with("refs/heads/"):
+				continue
+			branches.append(fields[0].trim_prefix("refs/heads/"))
+			if fields.size() > 1:
+				tracked_refs[fields[1]] = true
+	var remote_branches := PackedStringArray()
+	var remote_refs := run(root, ["for-each-ref", "--format=%(refname) %(symref)", "refs/remotes/"])
+	if success(remote_refs):
+		for line in str(remote_refs["text"]).split("\n", false):
+			var fields := line.strip_edges().split(" ", false)
+			# Ignore symbolic refs (including origin/HEAD) and existing upstreams.
+			if fields.size() == 1 and fields[0].begins_with("refs/remotes/") and not tracked_refs.has(fields[0]):
+				remote_branches.append(fields[0])
 	var stashes := run(root, ["stash", "list", "--format=%gd%x09%H%x09%gs"])
 	var tracked_origin := {"code": 1, "text": ""}
 	if success(branch) and success(origin):
@@ -215,7 +233,7 @@ func snapshot(root: String) -> Dictionary:
 		"head_oid": head["text"] if success(head) else "", "origin_oid": tracked_origin["text"] if success(tracked_origin) else "",
 		"push_urls": push_urls["text"] if success(push_urls) else "",
 		"status": status["text"] if success(status) else "Status unavailable.", "history": history["text"] if success(history) else "",
-		"branches": str(branches["text"]).split("\n", false) if success(branches) else PackedStringArray(),
+		"branches": branches, "remote_branches": remote_branches,
 		"stashes": parse_stashes(str(stashes["text"])) if success(stashes) else [],
 		"identity": success(author) and success(committer), "message": version["text"]}
 
@@ -234,6 +252,14 @@ func valid_branch(root: String, name: String) -> bool:
 
 func branch_action(root: String, action: String, data: Dictionary, state: Dictionary) -> Dictionary:
 	var name: String = str(data.get("branch", ""))
+	var remote_only: bool = data.get("remote", false)
+	if remote_only:
+		if action != "branch_switch":
+			return failure("Only local branches can be created or deleted here.")
+		if not name.begins_with("refs/remotes/") or not name in state.get("remote_branches", PackedStringArray()):
+			return failure("The selected remote branch is no longer available. Fetch and try again.")
+		# Git refuses a conflicting local branch name rather than overwriting it.
+		return run(root, ["switch", "--track", "--", name])
 	if not valid_branch(root, name):
 		return failure("Enter a valid local branch name.")
 	var exists: bool = name in state.get("branches", PackedStringArray())

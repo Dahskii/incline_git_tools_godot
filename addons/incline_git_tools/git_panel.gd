@@ -5,7 +5,7 @@ extends VBoxContainer
 
 signal files_changed
 const Git = preload("res://addons/incline_git_tools/git_runner.gd")
-const VERSION = "1.0.0"
+const VERSION = "1.0.1"
 var amend_commit: CheckButton
 var push_after_commit: CheckButton
 var identity_box: VBoxContainer
@@ -222,6 +222,7 @@ func _ready() -> void:
 	branch_picker = _dropdown(branch_section, "Switch to")
 	branch_picker.item_selected.connect(func(_index: int): _update_branch_stash_controls())
 	switch_button = _button(branch_section, "Switch Branch", _switch_branch)
+	_button(branch_section, "Fetch Remote Branches", func(): _start("fetch"))
 	new_branch = _field(branch_section, "New branch", "feature/my-feature")
 	new_branch.text_changed.connect(func(_value: String): _update_branch_stash_controls())
 	create_branch_button = _button(branch_section, "Create & Switch", _create_branch, "accent")
@@ -751,10 +752,11 @@ func _dropdown(parent: Container, title: String) -> OptionButton:
 	row.add_child(picker)
 	return picker
 
-func _selected_branch() -> String:
+func _selected_branch() -> Dictionary:
 	if branch_picker.selected < 0 or branch_picker.item_count == 0:
-		return ""
-	return str(branch_picker.get_item_metadata(branch_picker.selected))
+		return {}
+	var value: Variant = branch_picker.get_item_metadata(branch_picker.selected)
+	return value if value is Dictionary else {}
 
 func _selected_stash() -> Dictionary:
 	if stash_picker.selected < 0 or stash_picker.item_count == 0:
@@ -773,14 +775,22 @@ func _refresh_branch_stash_lists() -> void:
 	for name in state.get("branches", PackedStringArray()):
 		var index := branch_picker.item_count
 		branch_picker.add_item(str(name))
-		branch_picker.set_item_metadata(index, str(name))
-		if name == previous_branch:
+		var entry := {"branch": str(name), "remote": false}
+		branch_picker.set_item_metadata(index, entry)
+		if entry == previous_branch:
 			selected_branch_index = index
 		if name == branch:
 			current_index = index
+	for ref in state.get("remote_branches", PackedStringArray()):
+		var index := branch_picker.item_count
+		var entry := {"branch": str(ref), "remote": true}
+		branch_picker.add_item("Remote: " + str(ref).trim_prefix("refs/remotes/"))
+		branch_picker.set_item_metadata(index, entry)
+		if entry == previous_branch:
+			selected_branch_index = index
 	if branch_picker.item_count == 0:
-		branch_picker.add_item("No local branches")
-		branch_picker.set_item_metadata(0, "")
+		branch_picker.add_item("No branches — fetch remote branches")
+		branch_picker.set_item_metadata(0, {})
 		branch_picker.select(0)
 	else:
 		branch_picker.select(selected_branch_index if selected_branch_index >= 0 else maxi(current_index, 0))
@@ -803,10 +813,12 @@ func _update_branch_stash_controls() -> void:
 	var ready: bool = state.get("available", false) and state.get("head", false)
 	var locked := not ready or worker != null or filesystem_refreshing or addon_update_pending or shutting_down or not github_phase.is_empty()
 	var selected := _selected_branch()
-	var different: bool = not selected.is_empty() and selected != str(state.get("branch", ""))
+	var remote_only: bool = selected.get("remote", false)
+	var different: bool = not selected.is_empty() and (remote_only or selected.get("branch", "") != str(state.get("branch", "")))
 	branch_picker.disabled = locked or selected.is_empty()
+	switch_button.text = "Track & Switch" if remote_only else "Switch Branch"
 	switch_button.disabled = locked or not different
-	delete_branch_button.disabled = locked or not different
+	delete_branch_button.disabled = locked or not different or remote_only
 	new_branch.editable = not locked
 	create_branch_button.disabled = locked or new_branch.text.strip_edges().is_empty()
 	stash_message.editable = not locked
@@ -818,9 +830,9 @@ func _update_branch_stash_controls() -> void:
 	push_tags_button.disabled = locked or str(state.get("origin", "")).is_empty()
 
 func _switch_branch() -> void:
-	var name := _selected_branch()
-	if not name.is_empty():
-		_start("branch_switch", {"branch": name})
+	var selected := _selected_branch()
+	if not selected.is_empty():
+		_start("branch_switch", selected)
 
 func _create_branch() -> void:
 	var name := new_branch.text.strip_edges()
@@ -847,8 +859,9 @@ func _run_confirmed_operation() -> void:
 		_start(action, data)
 
 func _confirm_delete_branch() -> void:
-	var name := _selected_branch()
-	if name.is_empty() or name == state.get("branch", ""):
+	var selected := _selected_branch()
+	var name: String = str(selected.get("branch", ""))
+	if selected.get("remote", false) or name.is_empty() or name == state.get("branch", ""):
 		return
 	_confirm_operation("Delete Local Branch?", "Delete local branch %s?\nGit will refuse if it is not fully merged according to its normal safe-delete rules. No remote branch will be deleted." % name, "branch_delete", {"branch": name})
 
