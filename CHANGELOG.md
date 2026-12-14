@@ -4,7 +4,8 @@
 
 - Discover remote-only branches after Fetch or Pull and check them out with upstream tracking.
 - Exclude symbolic remote HEAD and already-tracked refs; keep deletion local-only.
-- Add Fetch Remote Branches in the branch section. Editor regression testing pending.
+- Add Fetch Remote Branches in the branch section.
+- Add Stash & Switch (including untracked files) and mandatory-confirmation Force Switch for local and remote branches; retain stashes after checkout failures and guard in-progress operations. Editor regression testing pending.
 
 ## 1.0.0 — 2026-12-03
 

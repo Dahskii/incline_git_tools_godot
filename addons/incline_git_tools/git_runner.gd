@@ -250,31 +250,75 @@ func valid_branch(root: String, name: String) -> bool:
 		return false
 	return success(run(root, ["check-ref-format", "refs/heads/" + name]))
 
+func check_switch_operation(root: String) -> Dictionary:
+	# Never implicitly abandon a merge, rebase or sequencer operation.
+	for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"]:
+		var result := run(root, ["rev-parse", "--git-path", marker])
+		if not success(result):
+			return failure("Cannot verify Git operation state. Switch cancelled.")
+		var path: String = str(result["text"])
+		if not path.is_absolute_path():
+			path = root.path_join(path)
+		if FileAccess.file_exists(path) or DirAccess.dir_exists_absolute(path):
+			return failure("Finish or abort the in-progress Git operation before using Stash & Switch or Force Switch.")
+	return {"code": 0, "text": ""}
+
 func branch_action(root: String, action: String, data: Dictionary, state: Dictionary) -> Dictionary:
 	var name: String = str(data.get("branch", ""))
 	var remote_only: bool = data.get("remote", false)
+	var switching: bool = action in ["branch_switch", "branch_stash_switch", "branch_force_switch"]
 	if remote_only:
-		if action != "branch_switch":
+		if not switching:
 			return failure("Only local branches can be created or deleted here.")
 		if not name.begins_with("refs/remotes/") or not name in state.get("remote_branches", PackedStringArray()):
 			return failure("The selected remote branch is no longer available. Fetch and try again.")
-		# Git refuses a conflicting local branch name rather than overwriting it.
-		return run(root, ["switch", "--track", "--", name])
-	if not valid_branch(root, name):
-		return failure("Enter a valid local branch name.")
-	var exists: bool = name in state.get("branches", PackedStringArray())
-	if action == "branch_create":
-		if exists:
-			return failure("A local branch with that name already exists.")
-		return run(root, ["switch", "-c", name])
-	if not exists:
-		return failure("The selected local branch no longer exists. Refresh Git status.")
-	if name == state.get("branch", ""):
-		return failure("The selected branch is already checked out.")
-	if action == "branch_switch":
-		return run(root, ["switch", "--no-guess", "--", name])
-	# Git's ordinary merged-branch check is retained. Never use -D here.
-	return run(root, ["branch", "-d", "--", name])
+	else:
+		if not valid_branch(root, name):
+			return failure("Enter a valid local branch name.")
+		var exists: bool = name in state.get("branches", PackedStringArray())
+		if action == "branch_create":
+			if exists:
+				return failure("A local branch with that name already exists.")
+			return run(root, ["switch", "-c", name])
+		if not exists:
+			return failure("The selected local branch no longer exists. Refresh Git status.")
+		if name == state.get("branch", ""):
+			return failure("The selected branch is already checked out.")
+	if not switching:
+		# Git's ordinary merged-branch check is retained. Never use -D here.
+		return run(root, ["branch", "-d", "--", name])
+	if state.get("status", "Status unavailable.") == "Status unavailable.":
+		return failure("Git status unavailable. Switch cancelled.")
+	var args: Array = ["switch"]
+	# -f also handles obstructing untracked files on Git versions where
+	# --discard-changes alone does not. Never use -C or git clean.
+	args.append("-f" if action == "branch_force_switch" else "--no-overwrite-ignore")
+	args.append("--track" if remote_only else "--no-guess")
+	args.append("--")
+	args.append(name)
+	if action != "branch_switch":
+		var operation := check_switch_operation(root)
+		if not success(operation):
+			return operation
+	if action == "branch_force_switch":
+		if not data.get("confirmed", false) or state.get("branch", "") != data.get("source_branch", "") or state.get("head_oid", "") != data.get("source_head", "") or state.get("status", "") != data.get("source_status", ""):
+			return failure("Repository state changed or confirmation is missing. Review and confirm again.")
+	if action == "branch_stash_switch":
+		var label: String = name.trim_prefix("refs/remotes/") if remote_only else name
+		var saved := run(root, ["stash", "push", "--include-untracked", "-m", "GitTools: before switching to " + label])
+		if not success(saved):
+			saved["text"] = str(saved["text"]) + "\nStash failed; no branch switch attempted. Inspect status and the stash list."
+			return saved
+		var remaining := run(root, ["status", "--porcelain=v1", "--untracked-files=all"])
+		if not success(remaining) or not str(remaining["text"]).is_empty():
+			return failure(str(saved["text"]) + "\nWorking tree is not clean after stashing. Switch skipped; inspect status and the stash list.")
+		var switched := run(root, args)
+		switched["text"] = str(saved["text"]) + "\n" + str(switched["text"]) + ("\nAny saved stash remains available in the Stash section." if success(switched) else "\nSwitch failed. Any saved stash is retained; use the Stash section to recover it.")
+		return switched
+	var result := run(root, args)
+	if action == "branch_switch" and not success(result):
+		result["text"] = str(result["text"]) + "\nReview the error; Stash & Switch can preserve local changes, or Force Switch can discard them."
+	return result
 
 func stash_action(root: String, action: String, data: Dictionary, state: Dictionary) -> Dictionary:
 	if action == "stash":
@@ -731,7 +775,7 @@ func perform(root: String, action: String, data: Dictionary) -> Dictionary:
 			result = run(root, ["pull", "--rebase"] if action == "rebase" else ["pull", "--no-rebase", "--no-edit"])
 	elif action == "fetch":
 		result = run(root, ["fetch", "--all", "--prune"])
-	elif action in ["branch_switch", "branch_create", "branch_delete"]:
+	elif action in ["branch_switch", "branch_stash_switch", "branch_force_switch", "branch_create", "branch_delete"]:
 		result = branch_action(root, action, data, before)
 	elif action in ["stash", "stash_pop", "stash_apply"]:
 		result = stash_action(root, action, data, before)

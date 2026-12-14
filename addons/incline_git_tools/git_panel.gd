@@ -25,11 +25,13 @@ var job_runner: RefCounted
 var cancel_transfer: Button
 var live_streamed := false
 var progress_phase := ""
-const WORKTREE_ACTIONS = ["setup", "pull", "rebase", "branch_switch", "branch_create", "stash", "stash_pop", "stash_apply", "force_pull", "discard_tracked", "clean_untracked", "ignore_apply"]
+const WORKTREE_ACTIONS = ["setup", "pull", "rebase", "branch_switch", "branch_stash_switch", "branch_force_switch", "branch_create", "stash", "stash_pop", "stash_apply", "force_pull", "discard_tracked", "clean_untracked", "ignore_apply"]
 var branch_picker: OptionButton
 var branch_current: Label
 var new_branch: LineEdit
 var switch_button: Button
+var stash_switch_button: Button
+var force_switch_button: Button
 var create_branch_button: Button
 var delete_branch_button: Button
 var stash_picker: OptionButton
@@ -222,6 +224,9 @@ func _ready() -> void:
 	branch_picker = _dropdown(branch_section, "Switch to")
 	branch_picker.item_selected.connect(func(_index: int): _update_branch_stash_controls())
 	switch_button = _button(branch_section, "Switch Branch", _switch_branch)
+	stash_switch_button = _button(branch_section, "Stash & Switch", _stash_switch)
+	force_switch_button = _button(branch_section, "Force Switch", _force_switch, "danger")
+	_note(branch_section, "Stash & Switch saves tracked and untracked changes. Force Switch discards local edits and obstructing files.")
 	_button(branch_section, "Fetch Remote Branches", func(): _start("fetch"))
 	new_branch = _field(branch_section, "New branch", "feature/my-feature")
 	new_branch.text_changed.connect(func(_value: String): _update_branch_stash_controls())
@@ -818,6 +823,8 @@ func _update_branch_stash_controls() -> void:
 	branch_picker.disabled = locked or selected.is_empty()
 	switch_button.text = "Track & Switch" if remote_only else "Switch Branch"
 	switch_button.disabled = locked or not different
+	stash_switch_button.disabled = locked or not different
+	force_switch_button.disabled = locked or not different or state.get("status", "Status unavailable.") == "Status unavailable."
 	delete_branch_button.disabled = locked or not different or remote_only
 	new_branch.editable = not locked
 	create_branch_button.disabled = locked or new_branch.text.strip_edges().is_empty()
@@ -833,6 +840,23 @@ func _switch_branch() -> void:
 	var selected := _selected_branch()
 	if not selected.is_empty():
 		_start("branch_switch", selected)
+
+func _stash_switch() -> void:
+	var selected := _selected_branch()
+	if not selected.is_empty():
+		_start("branch_stash_switch", selected)
+
+func _force_switch() -> void:
+	var selected := _selected_branch().duplicate(true)
+	if selected.is_empty() or state.get("status", "Status unavailable.") == "Status unavailable.":
+		return
+	var name: String = str(selected["branch"])
+	var label: String = name.trim_prefix("refs/remotes/") if selected.get("remote", false) else name
+	selected["confirmed"] = true
+	selected["source_branch"] = state.get("branch", "")
+	selected["source_head"] = state.get("head_oid", "")
+	selected["source_status"] = state.get("status", "")
+	_confirm_operation("Force Switch Branch?", "Switch from %s to %s?\n\nThis permanently discards staged and unstaged changes and may overwrite/delete obstructing untracked or ignored files. Existing commits and stashes are not intentionally removed. Save open editor files first.\n\nThis cannot be undone for uncommitted files." % [selected["source_branch"], label], "branch_force_switch", selected)
 
 func _create_branch() -> void:
 	var name := new_branch.text.strip_edges()
@@ -1190,6 +1214,8 @@ func _action_label(action: String) -> String:
 		"rebase": return "Pulling with rebase"
 		"fetch": return "Fetching remote refs"
 		"branch_switch": return "Switching branch"
+		"branch_stash_switch": return "Stashing and switching branch"
+		"branch_force_switch": return "Force switching branch"
 		"branch_create": return "Creating and switching branch"
 		"branch_delete": return "Deleting local branch"
 		"stash": return "Stashing changes"
